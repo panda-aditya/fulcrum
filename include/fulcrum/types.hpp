@@ -14,12 +14,22 @@ using Price = std::int64_t;
 using Quantity = std::uint64_t;
 using OrderId = std::uint64_t;
 
+// The participant an order belongs to. Positions, risk limits and
+// self-trade prevention are all keyed by account.
+using AccountId = std::uint32_t;
+
 // Assigned on insertion. Used for time priority instead of a wall-clock
 // timestamp: no clock resolution/skew issues, and — more importantly —
 // it makes the book's state a pure function of the *order* operations
 // arrive in, not *when* they happened to run. That property is what
 // makes deterministic replay possible.
 using SequenceNumber = std::uint64_t;
+
+// Simulated time in nanoseconds, carried on each inbound message by the
+// caller (a replay or backtest clock). Used for rate limits only — never
+// for priority — and never read from the wall clock, so replay stays
+// deterministic.
+using Timestamp = std::int64_t;
 
 enum class Side {
     Buy,
@@ -43,6 +53,18 @@ enum class TimeInForce {
     GTC,
     IOC,
     FOK,
+};
+
+// What happens when an incoming order would trade against a resting order
+// from the same account. Either way, no trade between the two is created.
+//   CancelResting   — cancel the resting order and keep matching against
+//     whatever is behind it. The default: the newest instruction wins.
+//   CancelAggressor — stop matching and drop the incoming order's
+//     remainder, even for GTC: resting it would cross the account's own
+//     order and leave the book crossed. The resting order is untouched.
+enum class SelfTradePolicy {
+    CancelResting,
+    CancelAggressor,
 };
 
 } // namespace fulcrum

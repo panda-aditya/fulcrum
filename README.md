@@ -1,1 +1,197 @@
-# Fulcrum!\[CI](https://github.com/panda-aditya/fulcrum/actions/workflows/ci.yml/badge.svg)C++20 limit order book and matching engine, built to be measured rather than claimed.This is a systems-engineering portfolio project: a price-time priority limit order book, growing phase by phase into a matching engine with pre-trade risk controls, deterministic replay of real market data, and benchmarked tick-to-trade latency (P50/P99/P99.9). Every performance claim in this repo is backed by a reproducible benchmark — see [Roadmap](#roadmap) for what's built and what's next.## Status: Phase 1 — Order book core## What's here* **Price-time priority order book** — add, cancel, modify, partial fill* **Queries** — best bid/ask, spread, mid-price, depth at a price, total depth, price-level snapshots* **Synthetic order generator** — seeded, deterministic, Poisson-timed; reused across every future phase for stress testing and benchmarking* **32 GoogleTest cases** covering correctness, edge cases, and a 5,000-event randomized stress test* **CI on every push** — plain build + sanitizer build (ASan + UBSan) as a matrix, both must pass## Design notes**Prices are integers, not floats.** `Price` is `int64\\\\\\\_t`, representing whole ticks. Comparing floating-point prices for equality is a classic source of subtle bugs in trading systems — two prices that should match can differ in their last bit due to rounding. Integer ticks avoid that entirely. Convert to real currency only at the display layer, using your instrument's tick size.**Time priority uses a sequence number, not a wall-clock timestamp.** Every order gets a monotonically increasing `seq` on arrival. No clock resolution or skew issues, and — more importantly — it makes the book's state a pure function of the *order* operations arrive in, not *when* they happened to run. That's the property that makes deterministic replay possible later.**Price levels are `std::list<OrderId>`, not `std::deque`.** Cancelling an order in the middle of a level needs O(1) removal given an iterator. `std::list` gives that; `std::deque` doesn't — erasing from the middle of a deque invalidates other iterators and is O(n). Every resting order stores the iterator to its own slot, so cancel is O(1) plus the O(log n) map lookup to find the level.**Modify preserves time priority only for same-price quantity decreases.** This mirrors real exchange behavior: shrinking your resting order doesn't let you cut the queue, but increasing size or moving price does — both go to the back, effectively as a new order.**This book does not match orders.** It's a data structure with correctness guarantees — price-time priority, accurate depth, clean level bookkeeping — not a trading venue. It will happily hold a "crossed" book (best bid ≥ best ask) if you insert crossing orders. Resolving that is the matching engine's job, in Phase 2, kept deliberately separate — a real exchange's book and its matching logic are different components too.## BuildRequires a C++20 compiler and CMake ≥ 3.16.```bashcmake -S . -B buildcmake --build build```Enable sanitizers:```bashcmake -S . -B build -DFULCRUM\\\\\\\_ENABLE\\\\\\\_SANITIZERS=ONcmake --build build```## Test```bashctest --test-dir build --output-on-failure```## Run the demo```bash./build/fulcrum\\\\\\\_demo```Builds a small book, prints it, cancels an order, partially fills another, and prints again — the fastest way to see the library actually do something.## Project structure```fulcrum/├── include/fulcrum/       # public headers│   ├── types.hpp│   ├── order.hpp│   ├── order\\\\\\\_book.hpp│   └── order\\\\\\\_generator.hpp├── src/                   # implementation│   ├── order\\\\\\\_book.cpp│   └── order\\\\\\\_generator.cpp├── apps/│   └── demo.cpp           # minimal runnable example├── tests/                 # GoogleTest suite├── .github/workflows/     # CI└── CMakeLists.txt```## Roadmap* \[x] **Phase 1 — Order book core**: price-time priority book, add/cancel/modify/partial-fill, best bid/ask/spread/mid/depth, synthetic order generator, GoogleTest coverage, CI with sanitizers* \[ ] **Phase 2 — Matching engine**: limit/market/IOC/FOK, trade generation, deterministic replay of identical input sequences* \[ ] **Phase 3 — Risk engine**: position/notional limits, price bands, order-rate limiting, kill switch* \[ ] **Phase 4 — Real market data replay**: recorded L2 data replayed deterministically against the book* \[ ] **Phase 5 — Benchmarking**: latency histograms (P50/P99/P99.9) under synthetic load, one measured optimization pass with before/after `perf` numbers## LicenseMIT — see [LICENSE](LICENSE).
+# Fulcrum
+
+![CI](https://github.com/panda-aditya/fulcrum/actions/workflows/ci.yml/badge.svg)
+
+An order and execution simulator in C++20: a price-time priority limit order book, a matching engine, pre-trade risk controls with position and loss limits, and exact position and P&L keeping, all behind one deterministic venue API.
+
+It is built to be measured rather than claimed. Every message carries a simulated timestamp, and the venue's state is a pure function of the messages it receives, so any session can be replayed bit for bit. A 20,000-event, 8-account stress test checks the risk and accounting invariants after every single event.
+
+## Status: Phase 3, pre-trade risk and positions
+
+## What's here
+
+| Component | What it does |
+|---|---|
+| `OrderBook` | Price-time priority book: add, cancel, modify, partial fill, depth queries, per-account open quantity in O(1) |
+| `MatchingEngine` | Limit and market orders; GTC, IOC and FOK; replace; self-trade prevention (cancel resting or cancel aggressor) |
+| `PositionKeeper` | Per-account position, average cost, realized and unrealized P&L in integer ticks, with overflow-checked arithmetic |
+| `RiskEngine` | Pre-trade checks with typed reject reasons: order size, notional, worst-case position, price band, rate limit, kill switch |
+| `Venue` | Runs risk, matching and positions together: submit, cancel and replace with simulated timestamps; market-order protection; manual and loss-triggered kill switches |
+| `OrderGenerator` | Seeded, deterministic Poisson order flow across many accounts, for stress tests and benchmarks |
+
+Also:
+
+* **174 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
+* **CI on every push.** A plain build and an AddressSanitizer + UndefinedBehaviorSanitizer build run as a matrix, and both must pass.
+
+## What the venue looks like
+
+From `fulcrum_demo`. Three accounts trade under limits of |position| <= 300, a price band of +/-200 ticks, a 5,000 loss limit for FUND and 3 orders per simulated millisecond for HFT:
+
+```
+2. FUND buys 60 @ 10010
+  -> Accepted
+     TRADE  FUND buys 60 from MM @ 10010
+
+3. FUND tries to buy 300 more: 60 held + 300 would exceed the 300 long limit
+  -> Rejected (PositionLimit)
+
+4. HFT fires 4 bids within the same millisecond
+  -> Accepted, resting 10
+  -> Accepted, resting 10
+  -> Accepted, resting 10
+  -> Rejected (RateLimited)
+
+5. MM sends SELL 50 @ 9990, which would cross its own bid
+  -> Accepted, resting 50
+     SELF-TRADE PREVENTED  resting order 1 (100) cancelled instead of trading with its own account
+
+6. ... HFT bids 9900 and MM sells into it
+  -> Accepted
+     TRADE  HFT buys 10 from MM @ 9900
+     KILL SWITCH  FUND hit its loss limit
+     KILL CANCEL  resting order 10 pulled
+
+Positions marked at 9900:
+  acct    position    avg cost    realized   unrealized     total
+  MM           -70      9994.3           0         6600      6600
+  FUND          60     10010.0           0        -6600     -6600   [killed]
+  HFT           10      9900.0           0            0         0
+  net position 0, net P&L 0 (zero-sum: every tick one account makes, another loses)
+```
+
+## How a message flows
+
+```
+submit / replace ──► price range check ──► RiskEngine::check ──► MatchingEngine ──► trades
+                                               ▲                     │                │
+                       snapshot: position,     │                     ▼                ▼
+                       open qty, reference,    └──────────────── OrderBook      PositionKeeper
+                       best bid/ask                                                   │
+                                                  loss check over every account ◄─────┘
+                                                  (kill switch + mass cancel)
+cancel ──► ownership check ──► OrderBook      (no risk check, no rate limit)
+```
+
+## Design notes
+
+### Order book
+
+**Prices are integers, not floats.** `Price` is `int64_t`, in whole ticks. Comparing floating-point prices for equality is a classic source of subtle bugs in trading systems, because two prices that should match can differ in their last bit. Integer ticks avoid that entirely. Convert to currency only at the display layer, using the instrument's tick size.
+
+**Time priority uses a sequence number, not a wall-clock timestamp.** Every order gets a monotonically increasing `seq` on arrival. The book's state is a pure function of the *order* in which operations arrive, not *when* they happened to run, which is what makes deterministic replay possible.
+
+**Price levels are `std::list<OrderId>`.** Cancelling an order in the middle of a level needs O(1) removal given an iterator. Every resting order stores the iterator to its own slot, so cancel is O(1) plus the O(log n) lookup of the level.
+
+**Modify keeps time priority only for same-price quantity decreases.** This mirrors real exchanges: shrinking your order doesn't let you cut the queue, but increasing size or moving price sends it to the back.
+
+**The book doesn't match.** It is a data structure with correctness guarantees and will hold a crossed book if you insert crossing orders. Matching is the engine's job, kept separate as it is in a real exchange.
+
+### Matching
+
+**Self-trade prevention is configurable.** By default an incoming order that would trade with its own account's resting order cancels the resting one and keeps matching (`CancelResting`). The alternative, `CancelAggressor`, cancels the rest of the incoming order instead. Fill-or-kill uses the same rule when checking whether it can fill, so the pre-check and the actual matching always agree.
+
+### Risk
+
+**The checks run in a fixed order and the first failure is reported:** unknown account, kill switch, rate limit, order size, reference price, price band, notional, position. The same input always gives the same reason.
+
+**Position limits count the worst case.** A buy is checked as `position + all open buys + this order <= max_long`, as if every open order filled. Exposure can't be built up quietly through resting orders. Fills move exposure from open orders to position, and cancels, including self-trade cancels, release it.
+
+**Notional is measured at the worst price the order could actually fill at.** A sell at 95 facing a stale bid at 150 would fill at 150, so it's checked at 150. Negative prices are handled the same way.
+
+**Market orders never go to the book raw.** They become limit orders at the edge of the price band, clamped to the venue's price range, and risk checks them at that same price. A market order can't sweep stale quotes beyond what risk approved. It never rests: GTC and IOC both behave as IOC, and FOK means all of it within the band or nothing.
+
+**The rate limit runs on simulated time.** It allows at most N orders in any window of W nanoseconds of the message timestamps, so it replays identically. Orders refused by a later check still count toward the limit. Orders refused by the rate limit itself don't, so a throttled account recovers once its window clears.
+
+**Kill switches are checked once per message.** After each message that trades, every account is revalued at the last trade price, in account-id order. Any account at or past its loss limit is switched off and its resting orders are cancelled in arrival order. A trade between two other accounts can trip a third, because it moves the mark.
+
+### Positions and P&L
+
+**Average cost, exact in integers.** Closing c of a position P removes `cost_basis × c / |P|` from the cost basis, rounded toward zero, and books the rest as realized P&L. The identity `realized + unrealized == cash + position × mark` then holds exactly, with no rounding drift. The stress test checks it against independently tracked cash after every event.
+
+**Overflow is checked, never wrapped.** All P&L arithmetic is overflow-checked `int64`, with no `__int128` so it builds on MSVC. The venue refuses position limits that could overflow on a single trade at its maximum price. If realized P&L still overflows over a very long run, the venue halts and refuses every later message instead of carrying on with a ledger that is missing fills.
+
+## Build
+
+Requires a C++20 compiler and CMake 3.16 or later.
+
+```bash
+cmake -S . -B build
+cmake --build build
+```
+
+With sanitizers:
+
+```bash
+cmake -S . -B build -DFULCRUM_ENABLE_SANITIZERS=ON
+cmake --build build
+```
+
+## Test
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+On Windows with the Visual Studio generator, add `-C Debug`.
+
+The stress test (`tests/venue_stress_test.cpp`) drives 20,000 seeded events across 8 accounts with different limits. After every event it checks that:
+
+* the book's per-account counters match the resting orders
+* worst-case exposure is within every limit
+* accounts that are switched off have nothing resting
+* P&L matches independently tracked cash exactly
+* no account still trading is past its loss limit
+* positions net to zero
+
+It also fails if trades, cancels, replaces, self-trade cancels, kills or any of the main reject reasons never actually happen. A second test hashes every result of a session: the same seed must give the same hash, and a different seed a different one.
+
+## Run the demo
+
+```bash
+./build/fulcrum_demo          # build/Debug/fulcrum_demo.exe on Windows
+```
+
+It walks through the order book, the matching engine and then the venue scenario shown above.
+
+## Project structure
+
+```
+fulcrum/
+├── include/fulcrum/          # public headers
+│   ├── types.hpp             # Price, Quantity, AccountId, Timestamp, Side, ...
+│   ├── order.hpp
+│   ├── trade.hpp
+│   ├── order_book.hpp
+│   ├── matching_engine.hpp
+│   ├── checked_math.hpp      # overflow-checked int64 arithmetic
+│   ├── position_keeper.hpp
+│   ├── risk_engine.hpp
+│   ├── venue.hpp
+│   └── order_generator.hpp
+├── src/                      # implementation
+├── apps/demo.cpp             # runnable walkthrough
+├── tests/                    # GoogleTest suite, including stress and determinism
+├── .github/workflows/ci.yml  # plain + sanitizer builds
+└── CMakeLists.txt
+```
+
+## Limitations
+
+* **One instrument per venue,** single-threaded, in process. There is no network layer yet.
+* **P&L is in ticks,** with no fees, funding or currency conversion.
+* **A killed account can't send any order, including one that would reduce its position,** until an operator disengages the switch. Cancels still work.
+* **Loss limits use the last trade price as the mark,** so a thin market can make them trip late or early.
+
+## Roadmap
+
+* [x] **Phase 1, order book core**: price-time priority book, add/cancel/modify/partial fill, depth queries, synthetic order generator, CI with sanitizers
+* [x] **Phase 2, matching engine**: limit/market, GTC/IOC/FOK, trade generation, replace, deterministic replay of identical input
+* [x] **Phase 3, risk and positions**: accounts, self-trade prevention, average-cost P&L, pre-trade risk with typed rejects, venue API, kill switches, multi-account stress and determinism tests
+* [ ] **Phase 4, market data replay**: recorded L2 data replayed deterministically against the venue
+* [ ] **Phase 5, benchmarking**: latency histograms (P50/P99/P99.9) under synthetic load, and one measured optimization pass with before/after numbers
+* [ ] **Phase 6, broker adapter**: the same risk engine and position keeper in front of a broker's paper-trading API
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -21,11 +21,22 @@ class OrderBook {
 public:
     explicit OrderBook(std::string symbol);
 
+    // Not copyable: every resting order stores an iterator into its price
+    // level's list, and a copy's iterators would still point into the
+    // original. Moving keeps them valid (the lists' nodes don't move).
+    OrderBook(const OrderBook&) = delete;
+    OrderBook& operator=(const OrderBook&) = delete;
+    OrderBook(OrderBook&&) noexcept = default;
+    OrderBook& operator=(OrderBook&&) noexcept = default;
+
     // --- Mutators ---
 
-    // Adds a new resting limit order. Throws std::invalid_argument if
-    // `id` already exists on this book, or if `quantity` is zero.
-    void add_order(OrderId id, Side side, Price price, Quantity quantity);
+    // Adds a new resting limit order owned by `account`. Throws
+    // std::invalid_argument if `id` already exists on this book, or if
+    // `quantity` is zero, and std::overflow_error if the account's open
+    // quantity on that side would exceed the Quantity range. Nothing
+    // changes when it throws.
+    void add_order(OrderId id, AccountId account, Side side, Price price, Quantity quantity);
 
     // Removes a resting order entirely. Throws std::invalid_argument if
     // `id` is not on this book.
@@ -65,6 +76,15 @@ public:
     // Total resting quantity across every price level on one side.
     Quantity total_depth(Side side) const;
 
+    // Total resting quantity `account` has on `side`, across all price
+    // levels. O(1): kept up to date by every mutator, so risk checks can
+    // read an account's open exposure without walking the book.
+    Quantity open_quantity(AccountId account, Side side) const;
+
+    // Whether `account`'s open quantity on `side`, less `release` (part of
+    // what is open now) plus `add`, still fits in a Quantity.
+    bool open_quantity_fits(AccountId account, Side side, Quantity add, Quantity release = 0) const;
+
     std::size_t order_count() const { return orders_.size(); }
     bool contains(OrderId id) const;
     const Order& get_order(OrderId id) const; // throws if not found
@@ -77,6 +97,14 @@ public:
     // rests at that price. Used by MatchingEngine's hot loop so it isn't
     // copying a whole level just to read its first element.
     std::optional<OrderId> front_at(Side side, Price price) const;
+
+    // Every resting order, in arrival (sequence) order. O(n log n): for
+    // mass cancels and test invariants, not the hot path. Sorted by seq so
+    // the result never depends on hash-map iteration order.
+    std::vector<Order> resting_orders() const;
+
+    // `account`'s resting order ids, in arrival (sequence) order.
+    std::vector<OrderId> orders_of(AccountId account) const;
 
     // Up to `max_levels` price levels, best first, as (price, total qty).
     std::vector<std::pair<Price, Quantity>> bid_levels(std::size_t max_levels = 10) const;
@@ -96,11 +124,23 @@ private:
     std::map<Price, std::list<OrderId>> asks_;
     std::unordered_map<OrderId, OrderLocation> orders_;
 
+    // Resting quantity per account and side. An entry is erased once both
+    // sides reach zero, so the map only holds accounts with open orders.
+    // Only ever looked up by key, never iterated, so its unspecified
+    // iteration order can't leak into any result.
+    struct OpenQuantity {
+        Quantity buy = 0;
+        Quantity sell = 0;
+    };
+    std::unordered_map<AccountId, OpenQuantity> open_quantity_;
+
     std::string symbol_;
     SequenceNumber next_seq_ = 0;
 
     void remove_from_level(Side side, Price price, std::list<OrderId>::iterator it);
     Quantity sum_quantity(const std::list<OrderId>& ids) const;
+    void add_open_quantity(AccountId account, Side side, Quantity quantity);
+    void remove_open_quantity(AccountId account, Side side, Quantity quantity);
 };
 
 } // namespace fulcrum
