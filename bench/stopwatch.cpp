@@ -95,6 +95,29 @@ std::optional<std::string> tsc_unsupported_reason() {
 #endif
 }
 
+std::string cpu_model() {
+#if FULCRUM_BENCH_X86_64
+    unsigned regs[4] = {};
+    cpuid(0x80000000u, regs);
+    if (regs[0] < 0x80000004u) return "unknown";
+    std::string brand;
+    for (unsigned leaf = 0x80000002u; leaf <= 0x80000004u; ++leaf) {
+        cpuid(leaf, regs);
+        for (unsigned r : regs) {
+            for (int i = 0; i < 4; ++i) {
+                const char c = static_cast<char>((r >> (8 * i)) & 0xff);
+                if (c != '\0') brand.push_back(c);
+            }
+        }
+    }
+    const auto first = brand.find_first_not_of(' ');
+    const auto last = brand.find_last_not_of(' ');
+    return first == std::string::npos ? "unknown" : brand.substr(first, last - first + 1);
+#else
+    return "unknown";
+#endif
+}
+
 bool pin_current_thread(unsigned core) {
     if (core >= 64) return false;
 #if defined(_WIN32)

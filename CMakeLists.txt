@@ -41,11 +41,11 @@ if(FULCRUM_BUILD_DEMO)
     target_link_libraries(fulcrum_demo PRIVATE fulcrum_core)
 endif()
 
-if(FULCRUM_BUILD_BENCH)
-    add_subdirectory(bench)
-endif()
-
 if(FULCRUM_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(FULCRUM_BUILD_BENCH)
+    add_subdirectory(bench)
 endif()

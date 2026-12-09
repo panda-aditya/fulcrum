@@ -45,7 +45,7 @@ struct Coverage {
 };
 
 struct SessionOutcome {
-    test::ReplayHash hash; // every result, every manual kill's cancels, then the final book and ledger
+    replay::ReplayHash hash; // every result, every manual kill's cancels, then the final book and ledger
     std::map<AccountId, std::int64_t> positions;
     std::map<AccountId, std::int64_t> realized;
     Coverage coverage;

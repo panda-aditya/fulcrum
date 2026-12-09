@@ -42,6 +42,9 @@ TimerKind default_timer_kind();
 // RDTSCP, extended CPUID leaves too low, or a TSC that isn't invariant.
 std::optional<std::string> tsc_unsupported_reason();
 
+// The CPU's brand string from CPUID (x86-64), or "unknown".
+std::string cpu_model();
+
 // Pins the calling thread to one logical core so the TSC is read on one
 // core throughout. Returns false if the OS refused.
 bool pin_current_thread(unsigned core);

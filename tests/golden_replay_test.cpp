@@ -17,7 +17,7 @@ constexpr AccountId kAccounts = 8;
 constexpr int kEvents = 50'000;
 
 struct EngineSessionOutcome {
-    test::ReplayHash hash;
+    replay::ReplayHash hash;
     std::size_t trades = 0;
     std::size_t self_trade_cancels = 0;
     std::size_t fok_rejects = 0;

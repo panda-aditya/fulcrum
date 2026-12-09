@@ -1,9 +1,11 @@
 #pragma once
 
-// A running FNV-1a hash over everything a replay produces, for tests that
-// pin behaviour: the same input must give the same hash before and after
-// any internal change. Every variable-length list is prefixed with its
-// length, so two different splits of the same values can't collide.
+// A running FNV-1a hash over everything a replay produces. Golden tests use
+// it to pin behaviour (the same input must give the same hash before and
+// after any internal change), and the benchmark harness uses it to prove
+// that two runs did identical work. Every variable-length list is prefixed
+// with its length, so two different splits of the same values can't
+// collide. Header-only, so tests can use it without the bench library.
 
 #include "fulcrum/matching_engine.hpp"
 #include "fulcrum/order_book.hpp"
@@ -13,7 +15,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace fulcrum::test {
+namespace fulcrum::replay {
 
 class ReplayHash {
 public:
@@ -106,4 +108,4 @@ private:
     std::uint64_t hash_ = 14695981039346656037ULL;
 };
 
-} // namespace fulcrum::test
+} // namespace fulcrum::replay
