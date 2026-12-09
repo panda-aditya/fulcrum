@@ -1,6 +1,7 @@
 # Fulcrum
 
-![CI](https://github.com/panda-aditya/fulcrum/actions/workflows/ci.yml/badge.svg)
+[![CI](https://img.shields.io/github/actions/workflow/status/panda-aditya/fulcrum/ci.yml?branch=main&label=CI&logo=github)](https://github.com/panda-aditya/fulcrum/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 An order and execution simulator in C++20: a price-time priority limit order book, a matching engine, pre-trade risk controls with position and loss limits, and exact position and P&L keeping, all behind one deterministic venue API.
 
@@ -60,17 +61,42 @@ Positions marked at 9900:
   net position 0, net P&L 0 (zero-sum: every tick one account makes, another loses)
 ```
 
-## How a message flows
+## Architecture
 
-```
-submit / replace ──► price range check ──► RiskEngine::check ──► MatchingEngine ──► trades
-                                               ▲                     │                │
-                       snapshot: position,     │                     ▼                ▼
-                       open qty, reference,    └──────────────── OrderBook      PositionKeeper
-                       best bid/ask                                                   │
-                                                  loss check over every account ◄─────┘
-                                                  (kill switch + mass cancel)
-cancel ──► ownership check ──► OrderBook      (no risk check, no rate limit)
+Every message goes through one `Venue`. New orders and replaces are range-checked, then checked by risk against a snapshot of the account's position, open orders and the market. Only orders that pass reach the matching engine. Trades update positions, and the loss check that follows can switch off any account and pull its resting orders. Cancels skip risk and the rate limit, so an account can always pull its own orders.
+
+```mermaid
+flowchart LR
+    client(["Client message<br/>with simulated timestamp"])
+
+    subgraph venue ["Venue: one instrument, deterministic"]
+        range{"Price within<br/>venue range?"}
+        risk["RiskEngine::check<br/>against a snapshot of position,<br/>open quantity, reference price<br/>and best bid/ask"]
+        engine["MatchingEngine<br/>GTC / IOC / FOK<br/>self-trade prevention"]
+        book[("OrderBook<br/>price-time priority")]
+        pos["PositionKeeper<br/>average cost, exact P and L"]
+        loss{"Loss limit hit?<br/>every account, id order"}
+        kill["Kill switch<br/>mass cancel in arrival order"]
+        own{"Sender owns<br/>the order?"}
+    end
+
+    refused(["Refused<br/>typed reject reason, book untouched"])
+    accepted(["Accepted<br/>trades and resting quantity"])
+
+    client -- "submit / replace" --> range
+    range -- yes --> risk
+    risk -- pass --> engine
+    engine <-- "match, rest" --> book
+    engine -- trades --> pos
+    pos --> loss
+    loss -- yes --> kill
+    kill -- "cancel resting" --> book
+    engine --> accepted
+    range -- no --> refused
+    risk -- "first failing check" --> refused
+    client -- "cancel: no risk check, no rate limit" --> own
+    own -- yes --> book
+    own -- no --> refused
 ```
 
 ## Design notes
