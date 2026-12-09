@@ -1,7 +1,6 @@
 #include "fulcrum/matching_engine.hpp"
 
 #include <algorithm>
-#include <limits>
 #include <stdexcept>
 
 namespace fulcrum {
@@ -98,29 +97,30 @@ MatchingEngine::NewOrderResult MatchingEngine::replace_order(OrderId id, Price n
 bool MatchingEngine::can_fully_fill(AccountId account, Side side, std::optional<Price> limit_price,
                                     Quantity quantity) const {
     const Side opposite = (side == Side::Buy) ? Side::Sell : Side::Buy;
-    const auto levels = (opposite == Side::Buy)
-        ? book_.bid_levels(std::numeric_limits<std::size_t>::max())
-        : book_.ask_levels(std::numeric_limits<std::size_t>::max());
 
     // Walks orders one by one, in the same price-time priority that
     // match_against_book uses, because own-account orders must be skipped
-    // (CancelResting) or must end the walk (CancelAggressor).
+    // (CancelResting) or must end the walk (CancelAggressor). It stops as
+    // soon as the answer is known, so its cost depends on the orders it
+    // would actually meet, not on the size of the book.
     Quantity needed = quantity;
-    for (const auto& [price, level_quantity] : levels) {
-        if (!crosses(side, limit_price, price)) break; // levels are best-first; nothing after this crosses either
-        for (OrderId resting_id : book_.orders_at(opposite, price)) {
-            const Order& resting = book_.get_order(resting_id);
-            if (resting.account == account) {
-                if (self_trade_policy_ == SelfTradePolicy::CancelAggressor) {
-                    return false; // matching would stop here, before reaching `quantity`
-                }
-                continue; // CancelResting: would be cancelled, contributes nothing
-            }
-            if (resting.quantity >= needed) return true;
-            needed -= resting.quantity;
+    bool fillable = false;
+    book_.for_each_order(opposite, [&](const Order& resting) {
+        if (!crosses(side, limit_price, resting.price)) return false; // best-first: nothing after this crosses
+        if (resting.account == account) {
+            // CancelAggressor: matching would stop here, before reaching
+            // `quantity`. Otherwise it would be cancelled and contributes
+            // nothing. Same test as match_against_book.
+            return self_trade_policy_ != SelfTradePolicy::CancelAggressor;
         }
-    }
-    return false;
+        if (resting.quantity >= needed) {
+            fillable = true;
+            return false;
+        }
+        needed -= resting.quantity;
+        return true;
+    });
+    return fillable;
 }
 
 MatchingEngine::MatchOutcome MatchingEngine::match_against_book(
