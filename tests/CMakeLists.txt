@@ -16,6 +16,7 @@ add_executable(fulcrum_tests
     risk_engine_test.cpp
     venue_test.cpp
     venue_stress_test.cpp
+    golden_replay_test.cpp
 )
 target_link_libraries(fulcrum_tests PRIVATE fulcrum_core GTest::gtest_main)
 

@@ -7,7 +7,9 @@ An order and execution simulator in C++20: a price-time priority limit order boo
 
 It is built to be measured rather than claimed. Every message carries a simulated timestamp, and the venue's state is a pure function of the messages it receives, so any session can be replayed bit for bit. A 20,000-event, 8-account stress test checks the risk and accounting invariants after every single event.
 
-## Status: Phase 3, pre-trade risk and positions
+## Status
+
+Phases 1 to 3 are complete: the order book, the matching engine, and pre-trade risk with positions and kill switches. Phase 5, latency benchmarking, is next. See the [roadmap](#roadmap).
 
 ## What's here
 
