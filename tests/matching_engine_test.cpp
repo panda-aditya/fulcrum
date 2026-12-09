@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 using namespace fulcrum;
 
 namespace {
@@ -669,4 +671,42 @@ TEST(SelfTradeTest, NoSelfTrade_DifferentAccounts_TradeNormally) {
         EXPECT_TRUE(result.self_trade_cancelled.empty());
         EXPECT_EQ(result.aggressor_cancelled_quantity, 0u);
     }
+}
+
+// --- quantity extremes ---
+
+TEST_P(MatchingEnginePolicyTest, Fok_LiquidityAddsUpPastQuantityMax_StillFills) {
+    constexpr Quantity kMax = std::numeric_limits<Quantity>::max();
+    MatchingEngine engine("TEST", GetParam());
+    engine.submit(limit_order_for(1, 1, Side::Sell, 10000, kMax - 1));
+    engine.submit(limit_order_for(2, 2, Side::Sell, 10001, 2)); // a running sum would wrap to 0
+
+    auto result = engine.submit(limit_order_for(3, 3, Side::Buy, 10001, kMax, TimeInForce::FOK));
+    EXPECT_FALSE(result.rejected);
+    ASSERT_EQ(result.trades.size(), 2u);
+    EXPECT_EQ(result.trades[0].quantity, kMax - 1);
+    EXPECT_EQ(result.trades[1].quantity, 1u);
+    EXPECT_EQ(engine.book().depth_at(Side::Sell, 10001), 1u);
+}
+
+TEST(MatchingEngineTest, RestingOrderThatWouldOverflowOpenQuantity_RefusedBeforeTrading) {
+    constexpr Quantity kMax = std::numeric_limits<Quantity>::max();
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order_for(7, 1, Side::Buy, 9990, kMax - 1));
+    engine.submit(limit_order_for(7, 2, Side::Buy, 9980, 1)); // account 7's open buys are now at the max
+    engine.submit(limit_order_for(8, 3, Side::Sell, 10000, 5));
+
+    // Could trade 5 and rest 5, but resting would overflow: refused first.
+    EXPECT_THROW(engine.submit(limit_order_for(7, 4, Side::Buy, 10000, 10)), std::overflow_error);
+    EXPECT_EQ(engine.book().depth_at(Side::Sell, 10000), 5u);
+
+    // A growing replace is refused before the original is cancelled.
+    EXPECT_THROW(engine.replace_order(2, 9980, 2), std::overflow_error);
+    ASSERT_TRUE(engine.book().contains(2));
+    EXPECT_EQ(engine.book().get_order(2).quantity, 1u);
+
+    // An IOC never rests, so it may still trade.
+    auto ioc = engine.submit(limit_order_for(7, 5, Side::Buy, 10000, 10, TimeInForce::IOC));
+    ASSERT_EQ(ioc.trades.size(), 1u);
+    EXPECT_EQ(ioc.trades[0].quantity, 5u);
 }

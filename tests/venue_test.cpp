@@ -456,3 +456,68 @@ TEST(VenueKillSwitchTest, Auto_NotTrippedAboveLimit) {
     EXPECT_TRUE(result.killed_accounts.empty());
     EXPECT_FALSE(venue.kill_switch_engaged(A));
 }
+
+// --- review fixes: seed, market price bounds, market FOK ---
+
+TEST(VenueTest, ReferenceSeed_Required_ZeroIsValid) {
+    VenueConfig c;
+    c.max_abs_price = 1000;
+    EXPECT_THROW(Venue("X", c), std::invalid_argument);
+    c.reference_seed = 0;
+    Venue venue("X", c);
+    EXPECT_EQ(venue.reference_price(), 0);
+}
+
+namespace {
+
+Venue tight_market_venue(Price seed) {
+    VenueConfig c;
+    c.reference_seed = seed;
+    c.max_abs_price = 100;
+    Venue venue("EDGE", c);
+    RiskLimits l = default_limits();
+    l.price_band_ticks = 10;
+    l.max_order_notional = 100; // one unit at |price| 100, but not at 110
+    venue.register_account(A, l);
+    venue.register_account(B, l);
+    return venue;
+}
+
+} // namespace
+
+TEST(VenueTest, MarketOrder_RiskCheckedAtClampedProtectionPrice_BothEdges) {
+    // Buy: band edge 110 is outside the venue's range; it is sent (and
+    // checked) at 100, so the notional cap of 100 passes.
+    auto up = tight_market_venue(100);
+    up.submit(sell(1, B, 100, 1), 0);
+    auto bought = up.submit(market(2, A, Side::Buy, 1), 1);
+    EXPECT_EQ(bought.status, Venue::Status::Accepted);
+    ASSERT_EQ(bought.trades.size(), 1u);
+    EXPECT_EQ(bought.trades[0].price, 100);
+
+    auto down = tight_market_venue(-100);
+    down.submit(buy(1, B, -100, 1), 0);
+    auto sold = down.submit(market(2, A, Side::Sell, 1), 1);
+    EXPECT_EQ(sold.status, Venue::Status::Accepted);
+    ASSERT_EQ(sold.trades.size(), 1u);
+    EXPECT_EQ(sold.trades[0].price, -100);
+}
+
+TEST(VenueTest, MarketOrder_UnknownAccount_StillReportsUnknownAccount) {
+    auto venue = venue_with();
+    EXPECT_EQ(venue.submit(market(1, 99, Side::Buy, 1), 0).reject_reason, RejectReason::UnknownAccount);
+}
+
+TEST(VenueTest, MarketFok_AllOrNothing_MarketIoc_TakesWhatIsThere) {
+    auto venue = venue_with();
+    venue.submit(sell(1, B, 10010, 5), 0);
+
+    auto fok = venue.submit({2, A, Side::Buy, OrderType::Market, 0, 10, TimeInForce::FOK}, 1);
+    EXPECT_EQ(fok.status, Venue::Status::FokUnfilled);
+    EXPECT_EQ(venue.book().depth_at(Side::Sell, 10010), 5u);
+
+    auto ioc = venue.submit({3, A, Side::Buy, OrderType::Market, 0, 10, TimeInForce::IOC}, 2);
+    ASSERT_EQ(ioc.trades.size(), 1u);
+    EXPECT_EQ(ioc.trades[0].quantity, 5u);
+    EXPECT_FALSE(venue.book().contains(3));
+}

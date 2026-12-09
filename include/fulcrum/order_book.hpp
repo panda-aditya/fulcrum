@@ -21,11 +21,21 @@ class OrderBook {
 public:
     explicit OrderBook(std::string symbol);
 
+    // Not copyable: every resting order stores an iterator into its price
+    // level's list, and a copy's iterators would still point into the
+    // original. Moving keeps them valid (the lists' nodes don't move).
+    OrderBook(const OrderBook&) = delete;
+    OrderBook& operator=(const OrderBook&) = delete;
+    OrderBook(OrderBook&&) noexcept = default;
+    OrderBook& operator=(OrderBook&&) noexcept = default;
+
     // --- Mutators ---
 
     // Adds a new resting limit order owned by `account`. Throws
     // std::invalid_argument if `id` already exists on this book, or if
-    // `quantity` is zero.
+    // `quantity` is zero, and std::overflow_error if the account's open
+    // quantity on that side would exceed the Quantity range. Nothing
+    // changes when it throws.
     void add_order(OrderId id, AccountId account, Side side, Price price, Quantity quantity);
 
     // Removes a resting order entirely. Throws std::invalid_argument if
@@ -70,6 +80,10 @@ public:
     // levels. O(1): kept up to date by every mutator, so risk checks can
     // read an account's open exposure without walking the book.
     Quantity open_quantity(AccountId account, Side side) const;
+
+    // Whether `account`'s open quantity on `side`, less `release` (part of
+    // what is open now) plus `add`, still fits in a Quantity.
+    bool open_quantity_fits(AccountId account, Side side, Quantity add, Quantity release = 0) const;
 
     std::size_t order_count() const { return orders_.size(); }
     bool contains(OrderId id) const;

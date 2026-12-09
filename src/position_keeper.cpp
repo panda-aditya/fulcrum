@@ -46,6 +46,18 @@ void PositionKeeper::apply_fill(AccountId account, Side side, Price price, Quant
     accounts_[account] = next;
 }
 
+namespace {
+
+// INT64_MIN has no positive counterpart, so a position there couldn't be
+// reduced (|position| doesn't fit). Refused before anything is stored.
+void refuse_int64_min(std::int64_t position) {
+    if (position == checked::kMin) {
+        throw std::overflow_error("PositionKeeper: position outside ±int64 max");
+    }
+}
+
+} // namespace
+
 PositionKeeper::Account PositionKeeper::after_fill(const Account& current, std::int64_t d, Price price) {
     Account next = current;
 
@@ -53,6 +65,7 @@ PositionKeeper::Account PositionKeeper::after_fill(const Account& current, std::
     if (current.position == 0 || (current.position > 0) == (d > 0)) {
         next.position = checked::add(current.position, d);
         next.cost_basis = checked::add(current.cost_basis, checked::mul(d, price));
+        refuse_int64_min(next.position);
         return next;
     }
 
@@ -78,6 +91,7 @@ PositionKeeper::Account PositionKeeper::after_fill(const Account& current, std::
         next.position = new_position;
         next.cost_basis = checked::mul(new_position, price);
     }
+    refuse_int64_min(next.position);
     return next;
 }
 

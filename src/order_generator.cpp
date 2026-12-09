@@ -1,5 +1,7 @@
 #include "fulcrum/order_generator.hpp"
 
+#include "fulcrum/checked_math.hpp"
+
 #include <cmath>
 
 namespace fulcrum {
@@ -17,9 +19,16 @@ OrderGenerator::OrderGenerator(Config config)
 
 OrderGenerator::Event OrderGenerator::next() {
     const double interarrival = interarrival_dist_(rng_);
+    // Accumulated as an integer so it is exactly non-decreasing. Both the
+    // conversion and the running sum are checked: a wrapped clock would
+    // break that guarantee.
+    const double step_ns = interarrival * 1e9;
+    if (!(step_ns < 9223372036854775808.0)) { // 2^63
+        throw std::overflow_error("OrderGenerator: interarrival too large for a nanosecond timestamp");
+    }
+    const Timestamp next_ns = checked::add(current_time_ns_, static_cast<Timestamp>(std::llround(step_ns)));
     current_time_ += interarrival;
-    // Accumulated as an integer so it is exactly non-decreasing.
-    current_time_ns_ += static_cast<Timestamp>(std::llround(interarrival * 1e9));
+    current_time_ns_ = next_ns;
 
     const bool want_cancel = cancel_dist_(rng_) && !live_orders_.empty();
 

@@ -276,3 +276,13 @@ TEST(PositionKeeperTest, Property_ExactPnlAndZeroSum_OverRandomMatching) {
     EXPECT_GT(trades_seen, 500u);
     EXPECT_GT(flips, 0u) << "the run never flipped a position through zero";
 }
+
+TEST(PositionKeeperTest, PositionAtInt64Min_Refused_SoEveryPositionCanBeReduced) {
+    PositionKeeper keeper;
+    keeper.apply_fill(7, Side::Sell, 0, static_cast<Quantity>(checked::kMax)); // short INT64_MAX
+    EXPECT_THROW(keeper.apply_fill(7, Side::Sell, 0, 1), std::overflow_error);
+    EXPECT_EQ(keeper.position(7), -checked::kMax); // unchanged
+
+    keeper.apply_fill(7, Side::Buy, 0, 1); // covering one unit works
+    EXPECT_EQ(keeper.position(7), -checked::kMax + 1);
+}

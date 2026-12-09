@@ -21,7 +21,7 @@ It is built to be measured rather than claimed. Every message carries a simulate
 
 Also:
 
-* **162 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
+* **174 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
 * **CI on every push.** A plain build and an AddressSanitizer + UndefinedBehaviorSanitizer build run as a matrix, and both must pass.
 
 ## What the venue looks like
@@ -99,7 +99,7 @@ cancel ──► ownership check ──► OrderBook      (no risk check, no rat
 
 **Notional is measured at the worst price the order could actually fill at.** A sell at 95 facing a stale bid at 150 would fill at 150, so it's checked at 150. Negative prices are handled the same way.
 
-**Market orders never go to the book raw.** They become IOC limit orders at the edge of the price band, so a market order can't sweep stale quotes beyond what risk approved.
+**Market orders never go to the book raw.** They become limit orders at the edge of the price band, clamped to the venue's price range, and risk checks them at that same price. A market order can't sweep stale quotes beyond what risk approved. It never rests: GTC and IOC both behave as IOC, and FOK means all of it within the band or nothing.
 
 **The rate limit runs on simulated time.** It allows at most N orders in any window of W nanoseconds of the message timestamps, so it replays identically. Orders refused by a later check still count toward the limit. Orders refused by the rate limit itself don't, so a throttled account recovers once its window clears.
 

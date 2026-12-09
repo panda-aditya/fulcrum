@@ -1,6 +1,7 @@
 #include "fulcrum/order_book.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace fulcrum {
@@ -13,6 +14,9 @@ void OrderBook::add_order(OrderId id, AccountId account, Side side, Price price,
     }
     if (orders_.find(id) != orders_.end()) {
         throw std::invalid_argument("OrderBook::add_order: duplicate order id");
+    }
+    if (!open_quantity_fits(account, side, quantity)) {
+        throw std::overflow_error("OrderBook::add_order: account open quantity would overflow");
     }
 
     const SequenceNumber seq = next_seq_++;
@@ -62,6 +66,11 @@ void OrderBook::modify_order(OrderId id, Price new_price, Quantity new_quantity)
         return;
     }
 
+    // Checked before the cancel, so a refused modify keeps the order and
+    // its queue position.
+    if (!open_quantity_fits(existing.account, existing.side, new_quantity, existing.quantity)) {
+        throw std::overflow_error("OrderBook::modify_order: account open quantity would overflow");
+    }
     cancel_order(id);
     add_order(id, existing.account, existing.side, new_price, new_quantity);
 }
@@ -220,6 +229,12 @@ Quantity OrderBook::sum_quantity(const std::list<OrderId>& ids) const {
         total += orders_.at(id).order.quantity;
     }
     return total;
+}
+
+bool OrderBook::open_quantity_fits(AccountId account, Side side, Quantity add, Quantity release) const {
+    const Quantity current = open_quantity(account, side);
+    if (release > current) return false;
+    return add <= std::numeric_limits<Quantity>::max() - (current - release);
 }
 
 void OrderBook::add_open_quantity(AccountId account, Side side, Quantity quantity) {

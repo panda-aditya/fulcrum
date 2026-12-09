@@ -32,7 +32,10 @@ Venue::Venue(std::string symbol, VenueConfig config)
     if (config_.max_abs_price <= 0 || config_.max_abs_price > checked::kMax / 4) {
         throw std::invalid_argument("Venue: max_abs_price must be in (0, int64 max / 4]");
     }
-    if (!price_in_range(config_.reference_seed)) {
+    if (!config_.reference_seed) {
+        throw std::invalid_argument("Venue: reference_seed is required");
+    }
+    if (!price_in_range(*config_.reference_seed)) {
         throw std::invalid_argument("Venue: reference_seed must be within ±max_abs_price");
     }
 }
@@ -73,7 +76,26 @@ Venue::Result Venue::submit(const NewOrder& order, Timestamp now) {
     }
 
     const RiskEngine::Snapshot snapshot = snapshot_for(order.account, std::nullopt);
-    const RiskEngine::Order risk_order{order.account, order.side, order.type, order.price, order.quantity};
+    RiskEngine::Order risk_order{order.account, order.side, order.type, order.price, order.quantity};
+
+    // A market order is checked by risk at the price it will actually be
+    // sent at: the band edge, clamped to the venue's price range. If the
+    // edge can't be computed (unknown account, or it overflows), it goes
+    // to risk as a market order and risk rejects it in its usual order.
+    std::optional<Price> protection;
+    if (order.type == OrderType::Market && risk_.is_registered(order.account)) {
+        try {
+            protection = risk_.market_protection_price(order.account, order.side, snapshot.reference);
+        } catch (const std::overflow_error&) {
+            protection.reset();
+        }
+        if (protection) {
+            protection = std::clamp(*protection, checked::neg(config_.max_abs_price), config_.max_abs_price);
+            risk_order.type = OrderType::Limit;
+            risk_order.price = *protection;
+        }
+    }
+
     if (auto reason = risk_.check(risk_order, now, snapshot)) {
         result.status = Status::Rejected;
         result.reject_reason = reason;
@@ -83,11 +105,8 @@ Venue::Result Venue::submit(const NewOrder& order, Timestamp now) {
     MatchingEngine::NewOrderRequest request{
         order.id, order.account, order.side, OrderType::Limit, order.price, order.quantity, order.time_in_force};
     if (order.type == OrderType::Market) {
-        // Risk passed, so a reference exists. Clamping to the venue's
-        // price range only ever brings the protection price closer to the
-        // reference, so it stays within what risk approved.
-        const Price protection = *risk_.market_protection_price(order.account, order.side, snapshot.reference);
-        request.price = std::clamp(protection, checked::neg(config_.max_abs_price), config_.max_abs_price);
+        // Risk passed, so the protection price was computed above.
+        request.price = *protection;
         request.time_in_force =
             (order.time_in_force == TimeInForce::FOK) ? TimeInForce::FOK : TimeInForce::IOC;
     }
@@ -168,7 +187,7 @@ Price Venue::reference_price() const {
         // (<= int64 max / 4), so ask − bid can't overflow.
         return *bid + (*ask - *bid) / 2;
     }
-    return config_.reference_seed;
+    return *config_.reference_seed;
 }
 
 void Venue::advance_clock(Timestamp now) {

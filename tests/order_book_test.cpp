@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 
 #include <iterator>
+#include <limits>
+#include <type_traits>
 #include <map>
 #include <random>
 #include <unordered_map>
@@ -448,4 +450,64 @@ TEST(OrderBookTest, RestingOrders_InSequenceOrder_AndOrdersOfAccount) {
     EXPECT_EQ(book.orders_of(7), (std::vector<OrderId>{20, 30}));
     EXPECT_EQ(book.orders_of(8), (std::vector<OrderId>{10}));
     EXPECT_TRUE(book.orders_of(9).empty());
+}
+
+// --- copy/move contract and open-quantity capacity ---
+
+static_assert(!std::is_copy_constructible_v<OrderBook>, "a copy's level iterators would point into the original");
+static_assert(!std::is_copy_assignable_v<OrderBook>);
+static_assert(std::is_nothrow_move_constructible_v<OrderBook>);
+static_assert(std::is_nothrow_move_assignable_v<OrderBook>);
+
+TEST(OrderBookTest, Move_KeepsOrdersUsable) {
+    OrderBook source("TEST");
+    source.add_order(1, 7, Side::Buy, 10000, 10);
+    source.add_order(2, 8, Side::Buy, 10000, 20);
+    source.add_order(3, 7, Side::Sell, 10010, 5);
+
+    OrderBook moved(std::move(source));
+    moved.cancel_order(1);       // erases through a stored list iterator
+    moved.reduce_quantity(2, 5); // partial fill
+    moved.modify_order(3, 10020, 5);
+    EXPECT_EQ(moved.front_at(Side::Buy, 10000), OrderId{2});
+    EXPECT_EQ(moved.depth_at(Side::Buy, 10000), 15u);
+    EXPECT_EQ(moved.open_quantity(7, Side::Buy), 0u);
+
+    OrderBook assigned("OTHER");
+    assigned = std::move(moved);
+    assigned.cancel_order(2);
+    assigned.cancel_order(3);
+    EXPECT_EQ(assigned.order_count(), 0u);
+}
+
+TEST(OrderBookTest, AddThatWouldOverflowOpenQuantity_Throws_BookUnchanged) {
+    constexpr Quantity kMax = std::numeric_limits<Quantity>::max();
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Buy, 10000, kMax);
+    EXPECT_THROW(book.add_order(2, 7, Side::Buy, 9990, 1), std::overflow_error);
+    EXPECT_FALSE(book.contains(2));
+    EXPECT_EQ(book.order_count(), 1u);
+    EXPECT_EQ(book.open_quantity(7, Side::Buy), kMax);
+
+    book.add_order(3, 7, Side::Sell, 10010, 1); // the other side has its own counter
+    book.add_order(4, 8, Side::Buy, 9990, 1);   // so does another account
+    book.cancel_order(1);
+    EXPECT_EQ(book.open_quantity(7, Side::Buy), 0u);
+}
+
+TEST(OrderBookTest, ModifyThatWouldOverflowOpenQuantity_Throws_KeepsPriority) {
+    constexpr Quantity kMax = std::numeric_limits<Quantity>::max();
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Buy, 10000, 1);
+    book.add_order(2, 8, Side::Buy, 10000, 5);       // queued behind order 1
+    book.add_order(3, 7, Side::Buy, 9990, kMax - 1); // account 7 now at the limit
+
+    EXPECT_THROW(book.modify_order(1, 10000, 2), std::overflow_error);
+    EXPECT_THROW(book.modify_order(1, 9980, 2), std::overflow_error);
+    EXPECT_EQ(book.front_at(Side::Buy, 10000), OrderId{1}); // still first in the queue
+    EXPECT_EQ(book.get_order(1).quantity, 1u);
+    EXPECT_EQ(book.open_quantity(7, Side::Buy), kMax);
+
+    book.modify_order(1, 9980, 1); // same size elsewhere fits
+    EXPECT_EQ(book.get_order(1).price, 9980);
 }

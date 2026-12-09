@@ -26,6 +26,13 @@ MatchingEngine::NewOrderResult MatchingEngine::submit(const NewOrderRequest& req
         throw std::invalid_argument("MatchingEngine::submit: duplicate order id");
     }
 
+    // An order that may rest is refused before it trades, rather than
+    // failing in add_order after its fills have already happened.
+    if (request.type == OrderType::Limit && request.time_in_force == TimeInForce::GTC &&
+        !book_.open_quantity_fits(request.account, request.side, request.quantity)) {
+        throw std::overflow_error("MatchingEngine::submit: account open quantity would overflow");
+    }
+
     const std::optional<Price> limit_price =
         (request.type == OrderType::Limit) ? std::optional<Price>(request.price) : std::nullopt;
 
@@ -78,6 +85,9 @@ MatchingEngine::NewOrderResult MatchingEngine::replace_order(OrderId id, Price n
     if (new_quantity == 0) {
         throw std::invalid_argument("MatchingEngine::replace_order: quantity must be positive");
     }
+    if (!book_.open_quantity_fits(existing.account, existing.side, new_quantity, existing.quantity)) {
+        throw std::overflow_error("MatchingEngine::replace_order: account open quantity would overflow");
+    }
     book_.cancel_order(id);
 
     NewOrderRequest request{id, existing.account, existing.side, OrderType::Limit,
@@ -95,7 +105,7 @@ bool MatchingEngine::can_fully_fill(AccountId account, Side side, std::optional<
     // Walks orders one by one, in the same price-time priority that
     // match_against_book uses, because own-account orders must be skipped
     // (CancelResting) or must end the walk (CancelAggressor).
-    Quantity available = 0;
+    Quantity needed = quantity;
     for (const auto& [price, level_quantity] : levels) {
         if (!crosses(side, limit_price, price)) break; // levels are best-first; nothing after this crosses either
         for (OrderId resting_id : book_.orders_at(opposite, price)) {
@@ -106,8 +116,8 @@ bool MatchingEngine::can_fully_fill(AccountId account, Side side, std::optional<
                 }
                 continue; // CancelResting: would be cancelled, contributes nothing
             }
-            available += resting.quantity;
-            if (available >= quantity) return true;
+            if (resting.quantity >= needed) return true;
+            needed -= resting.quantity;
         }
     }
     return false;

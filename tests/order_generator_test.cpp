@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -151,4 +152,27 @@ TEST(OrderGeneratorTest, TimestampNs_NonDecreasing_AndTracksSeconds) {
         // Rounded per step, so it can drift from seconds by at most 0.5 ns a step.
         EXPECT_NEAR(static_cast<double>(e.timestamp_ns), e.timestamp_seconds * 1e9, 0.5 * (i + 1) + 1);
     }
+}
+
+TEST(OrderGeneratorTest, TimestampOverflow_Throws_InsteadOfWrapping) {
+    OrderGenerator::Config huge_step;
+    huge_step.mean_interarrival_seconds = 1e12; // ~1e21 ns: past int64 in one step
+    OrderGenerator a(huge_step);
+    EXPECT_THROW(a.next(), std::overflow_error);
+
+    OrderGenerator::Config big_steps;
+    big_steps.mean_interarrival_seconds = 1e9; // ~1e18 ns a step: the running sum overflows soon
+    OrderGenerator b(big_steps);
+    Timestamp last = 0;
+    bool threw = false;
+    for (int i = 0; i < 1000 && !threw; ++i) {
+        try {
+            const auto e = b.next();
+            ASSERT_GE(e.timestamp_ns, last);
+            last = e.timestamp_ns;
+        } catch (const std::overflow_error&) {
+            threw = true;
+        }
+    }
+    EXPECT_TRUE(threw);
 }

@@ -39,7 +39,9 @@ namespace fulcrum {
 // behind an external venue.
 //
 // Every operation is all-or-nothing: if any intermediate value would
-// overflow int64, it throws std::overflow_error and no account changes.
+// overflow int64, or a position would leave ±int64 max (INT64_MIN itself
+// is refused, since |INT64_MIN| doesn't fit), it throws
+// std::overflow_error and no account changes.
 class PositionKeeper {
 public:
     // Applies both sides of a trade. Throws std::invalid_argument if the

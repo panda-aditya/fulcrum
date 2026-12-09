@@ -14,8 +14,9 @@ struct VenueConfig {
     SelfTradePolicy self_trade_policy = SelfTradePolicy::CancelResting;
     // The reference price before any trade or two-sided quote exists.
     // Mandatory, so there is always something to measure the price band
-    // against. Must be within ±max_abs_price.
-    Price reference_seed = 0;
+    // against: the constructor throws if it isn't set. Must be within
+    // ±max_abs_price.
+    std::optional<Price> reference_seed;
     // Every order price must satisfy |price| <= max_abs_price. Together
     // with the per-account position limits, this bounds every product the
     // position keeper forms. At most int64 max / 4.
@@ -34,9 +35,12 @@ struct VenueConfig {
 //   3. on a pass, sends it to the MatchingEngine and applies the trades
 //      to positions.
 //
-// Market orders are never sent raw: they become IOC limits at the band
-// edge (RiskEngine::market_protection_price), so they can't fill against
-// stale quotes beyond what risk approved.
+// Market orders are never sent raw: they become limits at the band edge
+// (RiskEngine::market_protection_price, clamped to ±max_abs_price), so
+// they can't fill against stale quotes beyond what risk approved. Risk
+// checks them at that same price. They never rest: GTC and IOC both
+// become IOC, and FOK stays FOK, meaning "all of it within the band, or
+// nothing".
 //
 // Kill switches: an engaged switch rejects new and replace orders with
 // RejectReason::KillSwitch and cancels the account's resting orders, in
@@ -73,7 +77,7 @@ public:
         OrderType type;
         Price price;            // ignored for Market
         Quantity quantity;
-        TimeInForce time_in_force = TimeInForce::GTC; // a Market order never rests: GTC behaves as IOC
+        TimeInForce time_in_force = TimeInForce::GTC; // Market: GTC behaves as IOC; FOK is kept
     };
 
     struct Result {
