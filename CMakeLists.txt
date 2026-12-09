@@ -12,6 +12,7 @@ endif()
 option(FULCRUM_ENABLE_SANITIZERS "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(FULCRUM_BUILD_TESTS "Build the GoogleTest test suite" ON)
 option(FULCRUM_BUILD_DEMO "Build the demo executable" ON)
+option(FULCRUM_BUILD_BENCH "Build the benchmark harness and its support library" OFF)
 
 if(MSVC)
     add_compile_options(/W4)
@@ -38,6 +39,10 @@ target_compile_features(fulcrum_core PUBLIC cxx_std_20)
 if(FULCRUM_BUILD_DEMO)
     add_executable(fulcrum_demo apps/demo.cpp)
     target_link_libraries(fulcrum_demo PRIVATE fulcrum_core)
+endif()
+
+if(FULCRUM_BUILD_BENCH)
+    add_subdirectory(bench)
 endif()
 
 if(FULCRUM_BUILD_TESTS)

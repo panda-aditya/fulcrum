@@ -20,5 +20,10 @@ add_executable(fulcrum_tests
 )
 target_link_libraries(fulcrum_tests PRIVATE fulcrum_core GTest::gtest_main)
 
+if(FULCRUM_BUILD_BENCH)
+    target_sources(fulcrum_tests PRIVATE latency_histogram_test.cpp stopwatch_test.cpp)
+    target_link_libraries(fulcrum_tests PRIVATE fulcrum_bench_support)
+endif()
+
 include(GoogleTest)
 gtest_discover_tests(fulcrum_tests)
