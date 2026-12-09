@@ -1,0 +1,106 @@
+#pragma once
+
+#include "fulcrum/order.hpp"
+
+#include <list>
+#include <map>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace fulcrum {
+
+// A price-time priority limit order book for a single instrument.
+//
+// This is a data structure, not a trading venue: it does not match orders
+// against each other on its own. It will happily hold a "crossed" book
+// (best bid >= best ask) if you insert crossing orders — resolving that
+// is MatchingEngine's job, kept deliberately separate. See README.md.
+class OrderBook {
+public:
+    explicit OrderBook(std::string symbol);
+
+    // --- Mutators ---
+
+    // Adds a new resting limit order. Throws std::invalid_argument if
+    // `id` already exists on this book, or if `quantity` is zero.
+    void add_order(OrderId id, Side side, Price price, Quantity quantity);
+
+    // Removes a resting order entirely. Throws std::invalid_argument if
+    // `id` is not on this book.
+    void cancel_order(OrderId id);
+
+    // Changes price and/or quantity of a resting order.
+    //
+    // Same price + quantity decrease (or equal): keeps time priority —
+    // matches real exchange behavior, since shrinking your order doesn't
+    // let you cut the queue.
+    // Any price change, or a quantity increase: loses time priority
+    // (implemented as cancel + re-add at the back of the relevant level).
+    //
+    // Throws std::invalid_argument if `id` is not on this book, or if
+    // `new_quantity` is zero.
+    void modify_order(OrderId id, Price new_price, Quantity new_quantity);
+
+    // Reduces the resting quantity of an order by `fill_quantity` — e.g.
+    // to represent a partial fill applied by a matching engine. If the
+    // remaining quantity reaches zero, the order is removed from the book.
+    // Throws std::invalid_argument if `id` is not found, or if
+    // `fill_quantity` is zero or exceeds the order's resting quantity.
+    void reduce_quantity(OrderId id, Quantity fill_quantity);
+
+    // --- Queries ---
+
+    const std::string& symbol() const { return symbol_; }
+
+    std::optional<Price> best_bid() const;
+    std::optional<Price> best_ask() const;
+    std::optional<Price> spread() const;      // best_ask - best_bid
+    std::optional<double> mid_price() const;  // (best_bid + best_ask) / 2
+
+    // Total resting quantity at an exact price. 0 if nothing rests there.
+    Quantity depth_at(Side side, Price price) const;
+
+    // Total resting quantity across every price level on one side.
+    Quantity total_depth(Side side) const;
+
+    std::size_t order_count() const { return orders_.size(); }
+    bool contains(OrderId id) const;
+    const Order& get_order(OrderId id) const; // throws if not found
+
+    // Order IDs resting at `price`, in time priority (front = earliest).
+    std::vector<OrderId> orders_at(Side side, Price price) const;
+
+    // The order at the front of `price`'s time-priority queue on `side` —
+    // the next one that would be matched there. std::nullopt if nothing
+    // rests at that price. Used by MatchingEngine's hot loop so it isn't
+    // copying a whole level just to read its first element.
+    std::optional<OrderId> front_at(Side side, Price price) const;
+
+    // Up to `max_levels` price levels, best first, as (price, total qty).
+    std::vector<std::pair<Price, Quantity>> bid_levels(std::size_t max_levels = 10) const;
+    std::vector<std::pair<Price, Quantity>> ask_levels(std::size_t max_levels = 10) const;
+
+private:
+    struct OrderLocation {
+        Order order;
+        std::list<OrderId>::iterator list_it;
+    };
+
+    // Bids sorted best-first (highest price first); asks sorted best-first
+    // (lowest price first). These are genuinely different C++ types because
+    // of the comparator template argument, which is why several methods
+    // below branch on `side` rather than sharing one generic code path.
+    std::map<Price, std::list<OrderId>, std::greater<Price>> bids_;
+    std::map<Price, std::list<OrderId>> asks_;
+    std::unordered_map<OrderId, OrderLocation> orders_;
+
+    std::string symbol_;
+    SequenceNumber next_seq_ = 0;
+
+    void remove_from_level(Side side, Price price, std::list<OrderId>::iterator it);
+    Quantity sum_quantity(const std::list<OrderId>& ids) const;
+};
+
+} // namespace fulcrum

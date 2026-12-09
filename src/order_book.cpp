@@ -1,0 +1,196 @@
+#include "fulcrum/order_book.hpp"
+
+#include <stdexcept>
+
+namespace fulcrum {
+
+OrderBook::OrderBook(std::string symbol) : symbol_(std::move(symbol)) {}
+
+void OrderBook::add_order(OrderId id, Side side, Price price, Quantity quantity) {
+    if (quantity == 0) {
+        throw std::invalid_argument("OrderBook::add_order: quantity must be positive");
+    }
+    if (orders_.find(id) != orders_.end()) {
+        throw std::invalid_argument("OrderBook::add_order: duplicate order id");
+    }
+
+    const SequenceNumber seq = next_seq_++;
+    std::list<OrderId>::iterator it;
+
+    if (side == Side::Buy) {
+        auto& level = bids_[price];
+        level.push_back(id);
+        it = std::prev(level.end());
+    } else {
+        auto& level = asks_[price];
+        level.push_back(id);
+        it = std::prev(level.end());
+    }
+
+    orders_.emplace(id, OrderLocation{Order{id, side, price, quantity, seq}, it});
+}
+
+void OrderBook::cancel_order(OrderId id) {
+    auto it = orders_.find(id);
+    if (it == orders_.end()) {
+        throw std::invalid_argument("OrderBook::cancel_order: order id not found");
+    }
+    const Order order = it->second.order; // copy: about to erase the map entry
+    remove_from_level(order.side, order.price, it->second.list_it);
+    orders_.erase(it);
+}
+
+void OrderBook::modify_order(OrderId id, Price new_price, Quantity new_quantity) {
+    auto it = orders_.find(id);
+    if (it == orders_.end()) {
+        throw std::invalid_argument("OrderBook::modify_order: order id not found");
+    }
+    if (new_quantity == 0) {
+        throw std::invalid_argument("OrderBook::modify_order: quantity must be positive");
+    }
+
+    const Order existing = it->second.order; // copy: cancel_order below erases this entry
+
+    if (new_price == existing.price && new_quantity <= existing.quantity) {
+        it->second.order.quantity = new_quantity;
+        return;
+    }
+
+    cancel_order(id);
+    add_order(id, existing.side, new_price, new_quantity);
+}
+
+void OrderBook::reduce_quantity(OrderId id, Quantity fill_quantity) {
+    auto it = orders_.find(id);
+    if (it == orders_.end()) {
+        throw std::invalid_argument("OrderBook::reduce_quantity: order id not found");
+    }
+    if (fill_quantity == 0 || fill_quantity > it->second.order.quantity) {
+        throw std::invalid_argument("OrderBook::reduce_quantity: invalid fill quantity");
+    }
+
+    it->second.order.quantity -= fill_quantity;
+    if (it->second.order.quantity == 0) {
+        cancel_order(id);
+    }
+}
+
+std::optional<Price> OrderBook::best_bid() const {
+    if (bids_.empty()) return std::nullopt;
+    return bids_.begin()->first;
+}
+
+std::optional<Price> OrderBook::best_ask() const {
+    if (asks_.empty()) return std::nullopt;
+    return asks_.begin()->first;
+}
+
+std::optional<Price> OrderBook::spread() const {
+    auto bid = best_bid();
+    auto ask = best_ask();
+    if (!bid || !ask) return std::nullopt;
+    return *ask - *bid;
+}
+
+std::optional<double> OrderBook::mid_price() const {
+    auto bid = best_bid();
+    auto ask = best_ask();
+    if (!bid || !ask) return std::nullopt;
+    return (static_cast<double>(*bid) + static_cast<double>(*ask)) / 2.0;
+}
+
+Quantity OrderBook::depth_at(Side side, Price price) const {
+    if (side == Side::Buy) {
+        auto it = bids_.find(price);
+        if (it == bids_.end()) return 0;
+        return sum_quantity(it->second);
+    }
+    auto it = asks_.find(price);
+    if (it == asks_.end()) return 0;
+    return sum_quantity(it->second);
+}
+
+Quantity OrderBook::total_depth(Side side) const {
+    Quantity total = 0;
+    if (side == Side::Buy) {
+        for (const auto& [price, ids] : bids_) total += sum_quantity(ids);
+    } else {
+        for (const auto& [price, ids] : asks_) total += sum_quantity(ids);
+    }
+    return total;
+}
+
+bool OrderBook::contains(OrderId id) const {
+    return orders_.find(id) != orders_.end();
+}
+
+const Order& OrderBook::get_order(OrderId id) const {
+    auto it = orders_.find(id);
+    if (it == orders_.end()) {
+        throw std::invalid_argument("OrderBook::get_order: order id not found");
+    }
+    return it->second.order;
+}
+
+std::vector<OrderId> OrderBook::orders_at(Side side, Price price) const {
+    std::vector<OrderId> result;
+    if (side == Side::Buy) {
+        auto it = bids_.find(price);
+        if (it != bids_.end()) result.assign(it->second.begin(), it->second.end());
+    } else {
+        auto it = asks_.find(price);
+        if (it != asks_.end()) result.assign(it->second.begin(), it->second.end());
+    }
+    return result;
+}
+
+std::optional<OrderId> OrderBook::front_at(Side side, Price price) const {
+    if (side == Side::Buy) {
+        auto it = bids_.find(price);
+        if (it == bids_.end() || it->second.empty()) return std::nullopt;
+        return it->second.front();
+    }
+    auto it = asks_.find(price);
+    if (it == asks_.end() || it->second.empty()) return std::nullopt;
+    return it->second.front();
+}
+
+std::vector<std::pair<Price, Quantity>> OrderBook::bid_levels(std::size_t max_levels) const {
+    std::vector<std::pair<Price, Quantity>> result;
+    for (const auto& [price, ids] : bids_) {
+        if (result.size() >= max_levels) break;
+        result.emplace_back(price, sum_quantity(ids));
+    }
+    return result;
+}
+
+std::vector<std::pair<Price, Quantity>> OrderBook::ask_levels(std::size_t max_levels) const {
+    std::vector<std::pair<Price, Quantity>> result;
+    for (const auto& [price, ids] : asks_) {
+        if (result.size() >= max_levels) break;
+        result.emplace_back(price, sum_quantity(ids));
+    }
+    return result;
+}
+
+void OrderBook::remove_from_level(Side side, Price price, std::list<OrderId>::iterator it) {
+    if (side == Side::Buy) {
+        auto level_it = bids_.find(price);
+        level_it->second.erase(it);
+        if (level_it->second.empty()) bids_.erase(level_it);
+    } else {
+        auto level_it = asks_.find(price);
+        level_it->second.erase(it);
+        if (level_it->second.empty()) asks_.erase(level_it);
+    }
+}
+
+Quantity OrderBook::sum_quantity(const std::list<OrderId>& ids) const {
+    Quantity total = 0;
+    for (OrderId id : ids) {
+        total += orders_.at(id).order.quantity;
+    }
+    return total;
+}
+
+} // namespace fulcrum
