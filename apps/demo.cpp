@@ -39,8 +39,9 @@ void print_trades(const std::vector<fulcrum::Trade>& trades) {
         return;
     }
     for (const auto& t : trades) {
-        std::cout << "  TRADE  buy=" << t.buy_order_id << "  sell=" << t.sell_order_id
-                   << "  price=" << t.price << "  qty=" << t.quantity << "\n";
+        std::cout << "  TRADE  buy=" << t.buy_order_id << " (acct " << t.buy_account << ")"
+                  << "  sell=" << t.sell_order_id << " (acct " << t.sell_account << ")"
+                  << "  price=" << t.price << "  qty=" << t.quantity << "\n";
     }
 }
 
@@ -49,11 +50,11 @@ void run_order_book_demo() {
 
     OrderBook book("FULCRUM-DEMO");
 
-    book.add_order(1, Side::Buy, 10098, 200);
-    book.add_order(2, Side::Buy, 10095, 400);
-    book.add_order(3, Side::Sell, 10102, 150);
-    book.add_order(4, Side::Sell, 10105, 300);
-    book.add_order(5, Side::Buy, 10098, 100); // joins order 1's level, behind it
+    book.add_order(1, /*account=*/101, Side::Buy, 10098, 200);
+    book.add_order(2, /*account=*/102, Side::Buy, 10095, 400);
+    book.add_order(3, /*account=*/103, Side::Sell, 10102, 150);
+    book.add_order(4, /*account=*/104, Side::Sell, 10105, 300);
+    book.add_order(5, /*account=*/105, Side::Buy, 10098, 100); // joins order 1's level, behind it
 
     print_book(book);
 
@@ -73,23 +74,23 @@ void run_matching_engine_demo() {
     MatchingEngine engine("FULCRUM-MATCH");
 
     std::cout << "\nResting: SELL 100 @ 10010 (order 10), SELL 200 @ 10015 (order 11)\n";
-    engine.submit({10, Side::Sell, OrderType::Limit, 10010, 100, TimeInForce::GTC});
-    engine.submit({11, Side::Sell, OrderType::Limit, 10015, 200, TimeInForce::GTC});
+    engine.submit({10, /*account=*/10, Side::Sell, OrderType::Limit, 10010, 100, TimeInForce::GTC});
+    engine.submit({11, /*account=*/11, Side::Sell, OrderType::Limit, 10015, 200, TimeInForce::GTC});
     print_book(engine.book());
 
     std::cout << "\nIncoming: BUY 350 @ 10015 limit, GTC (order 12) -- wants more than the "
                  "300 available, so it walks both levels and rests the leftover 50\n";
-    auto r1 = engine.submit({12, Side::Buy, OrderType::Limit, 10015, 350, TimeInForce::GTC});
+    auto r1 = engine.submit({12, /*account=*/12, Side::Buy, OrderType::Limit, 10015, 350, TimeInForce::GTC});
     print_trades(r1.trades);
     std::cout << "  resting remainder: " << r1.resting_quantity << "\n";
     print_book(engine.book());
 
     std::cout << "\nNew resting order: SELL 80 @ 10025 (order 13) -- above order 12's bid, so it just rests\n";
-    engine.submit({13, Side::Sell, OrderType::Limit, 10025, 80, TimeInForce::GTC});
+    engine.submit({13, /*account=*/13, Side::Sell, OrderType::Limit, 10025, 80, TimeInForce::GTC});
     print_book(engine.book());
 
     std::cout << "\nIncoming: BUY 1000 @ market, FOK (order 14) -- only 80 available, should reject cleanly\n";
-    auto r2 = engine.submit({14, Side::Buy, OrderType::Market, 0, 1000, TimeInForce::FOK});
+    auto r2 = engine.submit({14, /*account=*/14, Side::Buy, OrderType::Market, 0, 1000, TimeInForce::FOK});
     std::cout << "  rejected: " << std::boolalpha << r2.rejected << "\n";
     print_trades(r2.trades);
     print_book(engine.book());

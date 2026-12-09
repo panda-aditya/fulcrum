@@ -25,6 +25,7 @@ public:
 
     struct NewOrderRequest {
         OrderId id;
+        AccountId account;           // owner; carried onto the book and into every trade
         Side side;
         OrderType type;             // Limit or Market
         Price price;                 // ignored for Market orders
@@ -48,10 +49,11 @@ public:
     void cancel_order(OrderId id);
 
     // Cancels the existing resting order and resubmits it at the new
-    // price/quantity as a fresh GTC limit order — so a replace that
-    // becomes marketable executes immediately, exactly like any other new
-    // order would, rather than silently resting at a crossed price.
-    // Throws std::invalid_argument if `id` isn't currently resting.
+    // price/quantity as a fresh GTC limit order for the same account — so
+    // a replace that becomes marketable executes immediately, exactly like
+    // any other new order would, rather than silently resting at a crossed
+    // price. Throws std::invalid_argument if `id` isn't currently resting
+    // or `new_quantity` is zero; in both cases nothing changes.
     NewOrderResult replace_order(OrderId id, Price new_price, Quantity new_quantity);
 
     const OrderBook& book() const { return book_; }
@@ -62,7 +64,7 @@ private:
 
     bool can_fully_fill(Side side, std::optional<Price> limit_price, Quantity quantity) const;
     std::pair<std::vector<Trade>, Quantity> match_against_book(
-        OrderId id, Side side, std::optional<Price> limit_price, Quantity quantity);
+        OrderId id, AccountId account, Side side, std::optional<Price> limit_price, Quantity quantity);
 };
 
 } // namespace fulcrum

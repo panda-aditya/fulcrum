@@ -6,6 +6,7 @@ namespace fulcrum {
 
 struct Order {
     OrderId id;
+    AccountId account;
     Side side;
     Price price;
     Quantity quantity;   // remaining resting quantity

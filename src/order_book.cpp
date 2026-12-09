@@ -6,7 +6,7 @@ namespace fulcrum {
 
 OrderBook::OrderBook(std::string symbol) : symbol_(std::move(symbol)) {}
 
-void OrderBook::add_order(OrderId id, Side side, Price price, Quantity quantity) {
+void OrderBook::add_order(OrderId id, AccountId account, Side side, Price price, Quantity quantity) {
     if (quantity == 0) {
         throw std::invalid_argument("OrderBook::add_order: quantity must be positive");
     }
@@ -27,7 +27,8 @@ void OrderBook::add_order(OrderId id, Side side, Price price, Quantity quantity)
         it = std::prev(level.end());
     }
 
-    orders_.emplace(id, OrderLocation{Order{id, side, price, quantity, seq}, it});
+    orders_.emplace(id, OrderLocation{Order{id, account, side, price, quantity, seq}, it});
+    add_open_quantity(account, side, quantity);
 }
 
 void OrderBook::cancel_order(OrderId id) {
@@ -38,6 +39,9 @@ void OrderBook::cancel_order(OrderId id) {
     const Order order = it->second.order; // copy: about to erase the map entry
     remove_from_level(order.side, order.price, it->second.list_it);
     orders_.erase(it);
+    // `order.quantity` is what's still resting. After reduce_quantity has
+    // filled an order down to zero it's 0 here, so nothing is subtracted twice.
+    remove_open_quantity(order.account, order.side, order.quantity);
 }
 
 void OrderBook::modify_order(OrderId id, Price new_price, Quantity new_quantity) {
@@ -53,11 +57,12 @@ void OrderBook::modify_order(OrderId id, Price new_price, Quantity new_quantity)
 
     if (new_price == existing.price && new_quantity <= existing.quantity) {
         it->second.order.quantity = new_quantity;
+        remove_open_quantity(existing.account, existing.side, existing.quantity - new_quantity);
         return;
     }
 
     cancel_order(id);
-    add_order(id, existing.side, new_price, new_quantity);
+    add_order(id, existing.account, existing.side, new_price, new_quantity);
 }
 
 void OrderBook::reduce_quantity(OrderId id, Quantity fill_quantity) {
@@ -70,6 +75,7 @@ void OrderBook::reduce_quantity(OrderId id, Quantity fill_quantity) {
     }
 
     it->second.order.quantity -= fill_quantity;
+    remove_open_quantity(it->second.order.account, it->second.order.side, fill_quantity);
     if (it->second.order.quantity == 0) {
         cancel_order(id);
     }
@@ -118,6 +124,12 @@ Quantity OrderBook::total_depth(Side side) const {
         for (const auto& [price, ids] : asks_) total += sum_quantity(ids);
     }
     return total;
+}
+
+Quantity OrderBook::open_quantity(AccountId account, Side side) const {
+    auto it = open_quantity_.find(account);
+    if (it == open_quantity_.end()) return 0;
+    return side == Side::Buy ? it->second.buy : it->second.sell;
 }
 
 bool OrderBook::contains(OrderId id) const {
@@ -191,6 +203,29 @@ Quantity OrderBook::sum_quantity(const std::list<OrderId>& ids) const {
         total += orders_.at(id).order.quantity;
     }
     return total;
+}
+
+void OrderBook::add_open_quantity(AccountId account, Side side, Quantity quantity) {
+    auto& open = open_quantity_[account];
+    (side == Side::Buy ? open.buy : open.sell) += quantity;
+}
+
+void OrderBook::remove_open_quantity(AccountId account, Side side, Quantity quantity) {
+    if (quantity == 0) return;
+    auto it = open_quantity_.find(account);
+    // Every caller removes quantity it previously added, so the entry must
+    // exist and hold at least `quantity`; anything else is a bookkeeping bug.
+    if (it == open_quantity_.end()) {
+        throw std::logic_error("OrderBook: open quantity missing for account");
+    }
+    Quantity& open = (side == Side::Buy) ? it->second.buy : it->second.sell;
+    if (open < quantity) {
+        throw std::logic_error("OrderBook: open quantity would go negative");
+    }
+    open -= quantity;
+    if (it->second.buy == 0 && it->second.sell == 0) {
+        open_quantity_.erase(it);
+    }
 }
 
 } // namespace fulcrum

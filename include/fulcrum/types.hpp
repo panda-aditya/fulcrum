@@ -14,6 +14,10 @@ using Price = std::int64_t;
 using Quantity = std::uint64_t;
 using OrderId = std::uint64_t;
 
+// The participant an order belongs to. Positions, risk limits and
+// self-trade prevention are all keyed by account.
+using AccountId = std::uint32_t;
+
 // Assigned on insertion. Used for time priority instead of a wall-clock
 // timestamp: no clock resolution/skew issues, and — more importantly —
 // it makes the book's state a pure function of the *order* operations

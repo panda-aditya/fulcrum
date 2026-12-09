@@ -23,9 +23,10 @@ public:
 
     // --- Mutators ---
 
-    // Adds a new resting limit order. Throws std::invalid_argument if
-    // `id` already exists on this book, or if `quantity` is zero.
-    void add_order(OrderId id, Side side, Price price, Quantity quantity);
+    // Adds a new resting limit order owned by `account`. Throws
+    // std::invalid_argument if `id` already exists on this book, or if
+    // `quantity` is zero.
+    void add_order(OrderId id, AccountId account, Side side, Price price, Quantity quantity);
 
     // Removes a resting order entirely. Throws std::invalid_argument if
     // `id` is not on this book.
@@ -65,6 +66,11 @@ public:
     // Total resting quantity across every price level on one side.
     Quantity total_depth(Side side) const;
 
+    // Total resting quantity `account` has on `side`, across all price
+    // levels. O(1): kept up to date by every mutator, so risk checks can
+    // read an account's open exposure without walking the book.
+    Quantity open_quantity(AccountId account, Side side) const;
+
     std::size_t order_count() const { return orders_.size(); }
     bool contains(OrderId id) const;
     const Order& get_order(OrderId id) const; // throws if not found
@@ -96,11 +102,23 @@ private:
     std::map<Price, std::list<OrderId>> asks_;
     std::unordered_map<OrderId, OrderLocation> orders_;
 
+    // Resting quantity per account and side. An entry is erased once both
+    // sides reach zero, so the map only holds accounts with open orders.
+    // Only ever looked up by key, never iterated, so its unspecified
+    // iteration order can't leak into any result.
+    struct OpenQuantity {
+        Quantity buy = 0;
+        Quantity sell = 0;
+    };
+    std::unordered_map<AccountId, OpenQuantity> open_quantity_;
+
     std::string symbol_;
     SequenceNumber next_seq_ = 0;
 
     void remove_from_level(Side side, Price price, std::list<OrderId>::iterator it);
     Quantity sum_quantity(const std::list<OrderId>& ids) const;
+    void add_open_quantity(AccountId account, Side side, Quantity quantity);
+    void remove_open_quantity(AccountId account, Side side, Quantity quantity);
 };
 
 } // namespace fulcrum

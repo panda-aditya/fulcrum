@@ -24,7 +24,8 @@ MatchingEngine::NewOrderResult MatchingEngine::submit(const NewOrderRequest& req
         return NewOrderResult{{}, 0, /*rejected=*/true};
     }
 
-    auto [trades, remaining] = match_against_book(request.id, request.side, limit_price, request.quantity);
+    auto [trades, remaining] =
+        match_against_book(request.id, request.account, request.side, limit_price, request.quantity);
 
     // Market orders never rest — there's no price to rest at, regardless
     // of what time-in-force was requested for them.
@@ -34,7 +35,7 @@ MatchingEngine::NewOrderResult MatchingEngine::submit(const NewOrderRequest& req
         remaining > 0;
 
     if (should_rest) {
-        book_.add_order(request.id, request.side, request.price, remaining);
+        book_.add_order(request.id, request.account, request.side, request.price, remaining);
     }
 
     return NewOrderResult{std::move(trades), should_rest ? remaining : 0, /*rejected=*/false};
@@ -46,9 +47,15 @@ void MatchingEngine::cancel_order(OrderId id) {
 
 MatchingEngine::NewOrderResult MatchingEngine::replace_order(OrderId id, Price new_price, Quantity new_quantity) {
     const Order existing = book_.get_order(id); // throws if not found
+    // Validate before cancelling: once the original is gone, a submit that
+    // throws would lose it.
+    if (new_quantity == 0) {
+        throw std::invalid_argument("MatchingEngine::replace_order: quantity must be positive");
+    }
     book_.cancel_order(id);
 
-    NewOrderRequest request{id, existing.side, OrderType::Limit, new_price, new_quantity, TimeInForce::GTC};
+    NewOrderRequest request{id, existing.account, existing.side, OrderType::Limit,
+                            new_price, new_quantity, TimeInForce::GTC};
     return submit(request);
 }
 
@@ -71,7 +78,7 @@ bool MatchingEngine::can_fully_fill(Side side, std::optional<Price> limit_price,
 }
 
 std::pair<std::vector<Trade>, Quantity> MatchingEngine::match_against_book(
-    OrderId id, Side side, std::optional<Price> limit_price, Quantity quantity) {
+    OrderId id, AccountId account, Side side, std::optional<Price> limit_price, Quantity quantity) {
 
     std::vector<Trade> trades;
     const Side opposite = (side == Side::Buy) ? Side::Sell : Side::Buy;
@@ -96,6 +103,8 @@ std::pair<std::vector<Trade>, Quantity> MatchingEngine::match_against_book(
             next_trade_seq_++,
             side == Side::Buy ? id : *resting_id,
             side == Side::Buy ? *resting_id : id,
+            side == Side::Buy ? account : resting.account,
+            side == Side::Buy ? resting.account : account,
             id,
             resting.price,
             fill_qty,

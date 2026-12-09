@@ -7,14 +7,24 @@ using namespace fulcrum;
 
 namespace {
 
+// Unless a test says otherwise, every order belongs to its own account, so
+// no two orders in these tests ever share an owner (and self-trade
+// prevention never kicks in by accident).
+AccountId account_of(OrderId id) { return static_cast<AccountId>(id); }
+
 MatchingEngine::NewOrderRequest limit_order(OrderId id, Side side, Price price, Quantity qty,
                                              TimeInForce tif = TimeInForce::GTC) {
-    return MatchingEngine::NewOrderRequest{id, side, OrderType::Limit, price, qty, tif};
+    return MatchingEngine::NewOrderRequest{id, account_of(id), side, OrderType::Limit, price, qty, tif};
 }
 
 MatchingEngine::NewOrderRequest market_order(OrderId id, Side side, Quantity qty,
                                               TimeInForce tif = TimeInForce::IOC) {
-    return MatchingEngine::NewOrderRequest{id, side, OrderType::Market, 0, qty, tif};
+    return MatchingEngine::NewOrderRequest{id, account_of(id), side, OrderType::Market, 0, qty, tif};
+}
+
+MatchingEngine::NewOrderRequest limit_order_for(AccountId account, OrderId id, Side side, Price price,
+                                                Quantity qty, TimeInForce tif = TimeInForce::GTC) {
+    return MatchingEngine::NewOrderRequest{id, account, side, OrderType::Limit, price, qty, tif};
 }
 
 } // namespace
@@ -265,6 +275,8 @@ TEST(MatchingEngineTest, Determinism_SameOperationSequence_ProducesIdenticalTrad
     for (std::size_t i = 0; i < trades_a.size(); ++i) {
         EXPECT_EQ(trades_a[i].buy_order_id, trades_b[i].buy_order_id);
         EXPECT_EQ(trades_a[i].sell_order_id, trades_b[i].sell_order_id);
+        EXPECT_EQ(trades_a[i].buy_account, trades_b[i].buy_account);
+        EXPECT_EQ(trades_a[i].sell_account, trades_b[i].sell_account);
         EXPECT_EQ(trades_a[i].price, trades_b[i].price);
         EXPECT_EQ(trades_a[i].quantity, trades_b[i].quantity);
     }
@@ -274,4 +286,107 @@ TEST(MatchingEngineTest, Determinism_SameOperationSequence_ProducesIdenticalTrad
     EXPECT_EQ(engine_a.book().total_depth(Side::Buy), engine_b.book().total_depth(Side::Buy));
     EXPECT_EQ(engine_a.book().total_depth(Side::Sell), engine_b.book().total_depth(Side::Sell));
     EXPECT_EQ(engine_a.book().order_count(), engine_b.book().order_count());
+}
+
+// --- Accounts ---
+
+TEST(MatchingEngineTest, Trade_CarriesBothAccounts_BuyAggressor) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 50));
+    auto result = engine.submit(limit_order_for(8, 2, Side::Buy, 10000, 50));
+
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.trades[0].buy_account, 8u);
+    EXPECT_EQ(result.trades[0].sell_account, 7u);
+    EXPECT_EQ(result.trades[0].aggressor_order_id, 2u);
+}
+
+TEST(MatchingEngineTest, Trade_CarriesBothAccounts_SellAggressor) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order_for(7, 1, Side::Buy, 10000, 50));
+    auto result = engine.submit(limit_order_for(8, 2, Side::Sell, 10000, 50));
+
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.trades[0].buy_account, 7u);
+    EXPECT_EQ(result.trades[0].sell_account, 8u);
+}
+
+TEST(MatchingEngineTest, RestingRemainder_KeepsAccount) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 30));
+    engine.submit(limit_order_for(8, 2, Side::Buy, 10000, 50)); // 20 rests
+
+    ASSERT_TRUE(engine.book().contains(2));
+    EXPECT_EQ(engine.book().get_order(2).account, 8u);
+    EXPECT_EQ(engine.book().open_quantity(8, Side::Buy), 20u);
+    EXPECT_EQ(engine.book().open_quantity(7, Side::Sell), 0u);
+}
+
+TEST(MatchingEngineTest, PassiveFill_ReducesRestingAccountsOpenQuantity) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 100));
+    engine.submit(limit_order_for(8, 2, Side::Buy, 10000, 30));
+
+    EXPECT_EQ(engine.book().open_quantity(7, Side::Sell), 70u);
+}
+
+TEST(MatchingEngineTest, ReplaceOrder_KeepsAccount) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order_for(7, 1, Side::Buy, 10000, 50));
+    engine.replace_order(1, 9990, 40);
+
+    ASSERT_TRUE(engine.book().contains(1));
+    EXPECT_EQ(engine.book().get_order(1).account, 7u);
+    EXPECT_EQ(engine.book().open_quantity(7, Side::Buy), 40u);
+}
+
+TEST(MatchingEngineTest, ReplaceOrder_BecomesMarketable_TradeCarriesOriginalAccount) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order_for(7, 1, Side::Buy, 9990, 50));
+    engine.submit(limit_order_for(8, 2, Side::Sell, 10000, 50));
+
+    auto result = engine.replace_order(1, 10000, 50);
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.trades[0].buy_account, 7u);
+    EXPECT_EQ(result.trades[0].sell_account, 8u);
+}
+
+TEST(MatchingEngineTest, ReplaceOrder_ZeroQuantity_Throws_OriginalStillResting) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order_for(7, 1, Side::Buy, 10000, 50));
+
+    EXPECT_THROW(engine.replace_order(1, 10005, 0), std::invalid_argument);
+
+    ASSERT_TRUE(engine.book().contains(1));
+    EXPECT_EQ(engine.book().get_order(1).price, 10000);
+    EXPECT_EQ(engine.book().get_order(1).quantity, 50u);
+    EXPECT_EQ(engine.book().open_quantity(7, Side::Buy), 50u);
+}
+
+TEST(MatchingEngineTest, OpenQuantity_SumsToBookDepth_AfterRandomMatching) {
+    // Orders from a few accounts cross and partially fill each other. The
+    // per-account counters, summed, must always equal the book's own depth.
+    OrderGenerator::Config config;
+    config.random_seed = 123;
+    OrderGenerator generator(config);
+    MatchingEngine engine("TEST");
+    constexpr AccountId kAccounts = 4;
+
+    for (int i = 0; i < 3000; ++i) {
+        auto event = generator.next();
+        if (event.type == OrderGenerator::EventType::Add) {
+            const AccountId account = static_cast<AccountId>(event.order_id % kAccounts) + 1;
+            engine.submit(limit_order_for(account, event.order_id, event.side, event.price, event.quantity));
+        } else if (engine.book().contains(event.order_id)) {
+            engine.cancel_order(event.order_id);
+        }
+
+        Quantity buy = 0, sell = 0;
+        for (AccountId account = 1; account <= kAccounts; ++account) {
+            buy += engine.book().open_quantity(account, Side::Buy);
+            sell += engine.book().open_quantity(account, Side::Sell);
+        }
+        ASSERT_EQ(buy, engine.book().total_depth(Side::Buy)) << "event " << i;
+        ASSERT_EQ(sell, engine.book().total_depth(Side::Sell)) << "event " << i;
+    }
 }

@@ -3,9 +3,16 @@
 
 #include <gtest/gtest.h>
 
+#include <iterator>
+#include <map>
+#include <random>
 #include <unordered_map>
 
 using namespace fulcrum;
+
+namespace {
+constexpr AccountId kAccount = 1;
+} // namespace
 
 TEST(OrderBookTest, EmptyBookHasNoBestBidOrAsk) {
     OrderBook book("TEST");
@@ -17,7 +24,7 @@ TEST(OrderBookTest, EmptyBookHasNoBestBidOrAsk) {
 
 TEST(OrderBookTest, AddOrder_SingleBuy_BecomesBestBid) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 50);
+    book.add_order(1, kAccount, Side::Buy, 10000, 50);
 
     ASSERT_TRUE(book.best_bid().has_value());
     EXPECT_EQ(*book.best_bid(), 10000);
@@ -27,10 +34,10 @@ TEST(OrderBookTest, AddOrder_SingleBuy_BecomesBestBid) {
 
 TEST(OrderBookTest, BestBidIsHighestPrice_BestAskIsLowestPrice) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 10005, 10); // better bid
-    book.add_order(3, Side::Sell, 10020, 10);
-    book.add_order(4, Side::Sell, 10015, 10); // better ask
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 10005, 10); // better bid
+    book.add_order(3, kAccount, Side::Sell, 10020, 10);
+    book.add_order(4, kAccount, Side::Sell, 10015, 10); // better ask
 
     EXPECT_EQ(*book.best_bid(), 10005);
     EXPECT_EQ(*book.best_ask(), 10015);
@@ -38,8 +45,8 @@ TEST(OrderBookTest, BestBidIsHighestPrice_BestAskIsLowestPrice) {
 
 TEST(OrderBookTest, SpreadAndMidPrice) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Sell, 10010, 10);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Sell, 10010, 10);
 
     ASSERT_TRUE(book.spread().has_value());
     EXPECT_EQ(*book.spread(), 10);
@@ -49,20 +56,20 @@ TEST(OrderBookTest, SpreadAndMidPrice) {
 
 TEST(OrderBookTest, AddOrder_DuplicateId_Throws) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    EXPECT_THROW(book.add_order(1, Side::Sell, 10010, 5), std::invalid_argument);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    EXPECT_THROW(book.add_order(1, kAccount, Side::Sell, 10010, 5), std::invalid_argument);
 }
 
 TEST(OrderBookTest, AddOrder_ZeroQuantity_Throws) {
     OrderBook book("TEST");
-    EXPECT_THROW(book.add_order(1, Side::Buy, 10000, 0), std::invalid_argument);
+    EXPECT_THROW(book.add_order(1, kAccount, Side::Buy, 10000, 0), std::invalid_argument);
 }
 
 TEST(OrderBookTest, PriceTimePriority_SamePrice_FIFO) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 10000, 20);
-    book.add_order(3, Side::Buy, 10000, 30);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 10000, 20);
+    book.add_order(3, kAccount, Side::Buy, 10000, 30);
 
     auto ids = book.orders_at(Side::Buy, 10000);
     ASSERT_EQ(ids.size(), 3u);
@@ -73,8 +80,8 @@ TEST(OrderBookTest, PriceTimePriority_SamePrice_FIFO) {
 
 TEST(OrderBookTest, FrontAt_ReturnsEarliestOrder) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 10000, 20);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 10000, 20);
 
     auto front = book.front_at(Side::Buy, 10000);
     ASSERT_TRUE(front.has_value());
@@ -88,7 +95,7 @@ TEST(OrderBookTest, FrontAt_EmptyLevel_ReturnsNullopt) {
 
 TEST(OrderBookTest, CancelOrder_RemovesIt) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
     book.cancel_order(1);
 
     EXPECT_FALSE(book.contains(1));
@@ -103,8 +110,8 @@ TEST(OrderBookTest, CancelOrder_NotFound_Throws) {
 
 TEST(OrderBookTest, CancelOrder_LeavesOtherOrdersAtSameLevel) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 10000, 20);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 10000, 20);
     book.cancel_order(1);
 
     auto ids = book.orders_at(Side::Buy, 10000);
@@ -114,8 +121,8 @@ TEST(OrderBookTest, CancelOrder_LeavesOtherOrdersAtSameLevel) {
 
 TEST(OrderBookTest, CancelOrder_EmptyingLevel_RemovesLevel) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 9995, 10);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 9995, 10);
     book.cancel_order(1); // empties the 10000 level
 
     ASSERT_TRUE(book.best_bid().has_value());
@@ -125,8 +132,8 @@ TEST(OrderBookTest, CancelOrder_EmptyingLevel_RemovesLevel) {
 
 TEST(OrderBookTest, ModifyOrder_SamePriceQuantityDecrease_KeepsPriority) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 50);
-    book.add_order(2, Side::Buy, 10000, 30);
+    book.add_order(1, kAccount, Side::Buy, 10000, 50);
+    book.add_order(2, kAccount, Side::Buy, 10000, 30);
 
     book.modify_order(1, 10000, 10); // shrink order 1, same price
 
@@ -138,8 +145,8 @@ TEST(OrderBookTest, ModifyOrder_SamePriceQuantityDecrease_KeepsPriority) {
 
 TEST(OrderBookTest, ModifyOrder_QuantityIncrease_LosesPriority) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 10000, 30);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 10000, 30);
 
     book.modify_order(1, 10000, 50); // grow order 1, same price -> loses priority
 
@@ -152,7 +159,7 @@ TEST(OrderBookTest, ModifyOrder_QuantityIncrease_LosesPriority) {
 
 TEST(OrderBookTest, ModifyOrder_PriceChange_MovesLevelsAndLosesPriority) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
     book.modify_order(1, 10005, 10);
 
     EXPECT_EQ(book.depth_at(Side::Buy, 10000), 0u);
@@ -167,13 +174,13 @@ TEST(OrderBookTest, ModifyOrder_NotFound_Throws) {
 
 TEST(OrderBookTest, ModifyOrder_ZeroQuantity_Throws) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
     EXPECT_THROW(book.modify_order(1, 10000, 0), std::invalid_argument);
 }
 
 TEST(OrderBookTest, ReduceQuantity_PartialFill_UpdatesRemainingQuantity) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 100);
+    book.add_order(1, kAccount, Side::Buy, 10000, 100);
     book.reduce_quantity(1, 40);
 
     EXPECT_TRUE(book.contains(1));
@@ -182,7 +189,7 @@ TEST(OrderBookTest, ReduceQuantity_PartialFill_UpdatesRemainingQuantity) {
 
 TEST(OrderBookTest, ReduceQuantity_FullFill_RemovesOrder) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 100);
+    book.add_order(1, kAccount, Side::Buy, 10000, 100);
     book.reduce_quantity(1, 100);
 
     EXPECT_FALSE(book.contains(1));
@@ -191,7 +198,7 @@ TEST(OrderBookTest, ReduceQuantity_FullFill_RemovesOrder) {
 
 TEST(OrderBookTest, ReduceQuantity_ExceedsResting_Throws) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 100);
+    book.add_order(1, kAccount, Side::Buy, 10000, 100);
     EXPECT_THROW(book.reduce_quantity(1, 150), std::invalid_argument);
 }
 
@@ -202,9 +209,9 @@ TEST(OrderBookTest, ReduceQuantity_NotFound_Throws) {
 
 TEST(OrderBookTest, DepthAtPrice_SumsAllOrdersAtThatLevel) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 10000, 20);
-    book.add_order(3, Side::Buy, 9995, 5);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 10000, 20);
+    book.add_order(3, kAccount, Side::Buy, 9995, 5);
 
     EXPECT_EQ(book.depth_at(Side::Buy, 10000), 30u);
     EXPECT_EQ(book.depth_at(Side::Buy, 9995), 5u);
@@ -213,9 +220,9 @@ TEST(OrderBookTest, DepthAtPrice_SumsAllOrdersAtThatLevel) {
 
 TEST(OrderBookTest, TotalDepth_SumsAcrossAllLevels) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 9995, 20);
-    book.add_order(3, Side::Sell, 10010, 15);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 9995, 20);
+    book.add_order(3, kAccount, Side::Sell, 10010, 15);
 
     EXPECT_EQ(book.total_depth(Side::Buy), 30u);
     EXPECT_EQ(book.total_depth(Side::Sell), 15u);
@@ -223,9 +230,9 @@ TEST(OrderBookTest, TotalDepth_SumsAcrossAllLevels) {
 
 TEST(OrderBookTest, BidLevels_OrderedBestFirst_RespectsMaxLevels) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10000, 10);
-    book.add_order(2, Side::Buy, 10005, 10);
-    book.add_order(3, Side::Buy, 9995, 10);
+    book.add_order(1, kAccount, Side::Buy, 10000, 10);
+    book.add_order(2, kAccount, Side::Buy, 10005, 10);
+    book.add_order(3, kAccount, Side::Buy, 9995, 10);
 
     auto levels = book.bid_levels(2);
     ASSERT_EQ(levels.size(), 2u);
@@ -235,8 +242,8 @@ TEST(OrderBookTest, BidLevels_OrderedBestFirst_RespectsMaxLevels) {
 
 TEST(OrderBookTest, AskLevels_OrderedBestFirst) {
     OrderBook book("TEST");
-    book.add_order(1, Side::Sell, 10020, 10);
-    book.add_order(2, Side::Sell, 10010, 10);
+    book.add_order(1, kAccount, Side::Sell, 10020, 10);
+    book.add_order(2, kAccount, Side::Sell, 10010, 10);
 
     auto levels = book.ask_levels(10);
     ASSERT_EQ(levels.size(), 2u);
@@ -249,8 +256,8 @@ TEST(OrderBookTest, CrossedBook_IsAllowed_MatchingIsNotThisComponentsJob) {
     // That's MatchingEngine's job, deliberately kept separate. This test
     // documents that as intended behavior, not a bug.
     OrderBook book("TEST");
-    book.add_order(1, Side::Buy, 10010, 10);
-    book.add_order(2, Side::Sell, 10000, 10);
+    book.add_order(1, kAccount, Side::Buy, 10010, 10);
+    book.add_order(2, kAccount, Side::Sell, 10000, 10);
 
     EXPECT_EQ(*book.best_bid(), 10010);
     EXPECT_EQ(*book.best_ask(), 10000);
@@ -270,7 +277,7 @@ TEST(OrderBookTest, StressTest_RandomAddsAndCancels_InvariantsHold) {
     for (int i = 0; i < 5000; ++i) {
         auto event = generator.next();
         if (event.type == OrderGenerator::EventType::Add) {
-            book.add_order(event.order_id, event.side, event.price, event.quantity);
+            book.add_order(event.order_id, kAccount, event.side, event.price, event.quantity);
             live[event.order_id] = event.quantity;
             total_added += event.quantity;
         } else {
@@ -286,4 +293,142 @@ TEST(OrderBookTest, StressTest_RandomAddsAndCancels_InvariantsHold) {
 
     const Quantity expected_remaining = total_added - total_cancelled;
     EXPECT_EQ(book.total_depth(Side::Buy) + book.total_depth(Side::Sell), expected_remaining);
+}
+
+// --- Accounts and open quantity ---
+
+TEST(OrderBookTest, GetOrder_CarriesAccount) {
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Buy, 10000, 10);
+    EXPECT_EQ(book.get_order(1).account, 7u);
+}
+
+TEST(OrderBookTest, OpenQuantity_UnknownAccount_IsZero) {
+    OrderBook book("TEST");
+    EXPECT_EQ(book.open_quantity(42, Side::Buy), 0u);
+    EXPECT_EQ(book.open_quantity(42, Side::Sell), 0u);
+}
+
+TEST(OrderBookTest, OpenQuantity_SeparatesAccountsAndSides) {
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Buy, 10000, 10);
+    book.add_order(2, 7, Side::Buy, 9995, 20);
+    book.add_order(3, 7, Side::Sell, 10010, 5);
+    book.add_order(4, 8, Side::Buy, 10000, 40);
+
+    EXPECT_EQ(book.open_quantity(7, Side::Buy), 30u);
+    EXPECT_EQ(book.open_quantity(7, Side::Sell), 5u);
+    EXPECT_EQ(book.open_quantity(8, Side::Buy), 40u);
+    EXPECT_EQ(book.open_quantity(8, Side::Sell), 0u);
+}
+
+TEST(OrderBookTest, OpenQuantity_Cancel_SubtractsRemaining) {
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Buy, 10000, 10);
+    book.add_order(2, 7, Side::Buy, 10000, 20);
+    book.cancel_order(1);
+    EXPECT_EQ(book.open_quantity(7, Side::Buy), 20u);
+    book.cancel_order(2);
+    EXPECT_EQ(book.open_quantity(7, Side::Buy), 0u);
+}
+
+TEST(OrderBookTest, OpenQuantity_PartialThenFullFill) {
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Sell, 10000, 100);
+    book.reduce_quantity(1, 40);
+    EXPECT_EQ(book.open_quantity(7, Side::Sell), 60u);
+    // The full fill falls through to cancel_order with nothing left resting:
+    // the remaining 60 must be subtracted exactly once.
+    book.reduce_quantity(1, 60);
+    EXPECT_EQ(book.open_quantity(7, Side::Sell), 0u);
+    EXPECT_FALSE(book.contains(1));
+}
+
+TEST(OrderBookTest, OpenQuantity_PartialFillThenCancel) {
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Buy, 10000, 100);
+    book.reduce_quantity(1, 30);
+    book.cancel_order(1);
+    EXPECT_EQ(book.open_quantity(7, Side::Buy), 0u);
+}
+
+TEST(OrderBookTest, OpenQuantity_ModifyInPlaceDecrease) {
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Buy, 10000, 50);
+    book.modify_order(1, 10000, 20); // keeps priority, adjusted in place
+    EXPECT_EQ(book.open_quantity(7, Side::Buy), 20u);
+}
+
+TEST(OrderBookTest, OpenQuantity_ModifyRepriceAndIncrease_KeepAccount) {
+    OrderBook book("TEST");
+    book.add_order(1, 7, Side::Sell, 10010, 50);
+    book.modify_order(1, 10020, 50); // reprice: cancel + re-add
+    EXPECT_EQ(book.open_quantity(7, Side::Sell), 50u);
+    EXPECT_EQ(book.get_order(1).account, 7u);
+
+    book.modify_order(1, 10020, 80); // increase: cancel + re-add
+    EXPECT_EQ(book.open_quantity(7, Side::Sell), 80u);
+    EXPECT_EQ(book.get_order(1).account, 7u);
+}
+
+TEST(OrderBookTest, StressTest_OpenQuantity_MatchesBruteForceAfterEveryOperation) {
+    // Random adds, cancels, partial/full fills and modifies (in-place
+    // decreases, increases, reprices) across several accounts. After every
+    // operation, the book's O(1) counters must equal a sum over a model of
+    // what should be resting.
+    OrderBook book("STRESS");
+    std::mt19937_64 rng(11);
+    constexpr AccountId kAccounts = 5;
+
+    struct Live { AccountId account; Side side; Quantity quantity; };
+    std::map<OrderId, Live> model; // ordered, so picking "the n-th live order" is deterministic
+    OrderId next_id = 1;
+
+    auto pick = [&]() {
+        auto it = model.begin();
+        std::advance(it, static_cast<long>(rng() % model.size()));
+        return it;
+    };
+
+    for (int step = 0; step < 5000; ++step) {
+        const auto action = model.empty() ? 0 : rng() % 5;
+        if (action == 0) {
+            const OrderId id = next_id++;
+            const AccountId account = static_cast<AccountId>(rng() % kAccounts) + 1;
+            const Side side = (rng() % 2) ? Side::Buy : Side::Sell;
+            const Price price = 10000 + static_cast<Price>(rng() % 21) - 10;
+            const Quantity qty = 1 + rng() % 100;
+            book.add_order(id, account, side, price, qty);
+            model[id] = {account, side, qty};
+        } else if (action == 1) {
+            auto it = pick();
+            book.cancel_order(it->first);
+            model.erase(it);
+        } else if (action == 2) {
+            auto it = pick();
+            const Quantity fill = 1 + rng() % it->second.quantity; // sometimes the whole order
+            book.reduce_quantity(it->first, fill);
+            it->second.quantity -= fill;
+            if (it->second.quantity == 0) model.erase(it);
+        } else {
+            auto it = pick();
+            const Order& current = book.get_order(it->first);
+            const bool reprice = (action == 4);
+            const Price new_price = reprice ? current.price + 1 : current.price;
+            const Quantity new_qty = 1 + rng() % 120; // decrease, equal or increase
+            book.modify_order(it->first, new_price, new_qty);
+            it->second.quantity = new_qty;
+        }
+
+        for (AccountId account = 1; account <= kAccounts; ++account) {
+            Quantity expected_buy = 0, expected_sell = 0;
+            for (const auto& [id, live] : model) {
+                if (live.account != account) continue;
+                (live.side == Side::Buy ? expected_buy : expected_sell) += live.quantity;
+            }
+            ASSERT_EQ(book.open_quantity(account, Side::Buy), expected_buy) << "step " << step;
+            ASSERT_EQ(book.open_quantity(account, Side::Sell), expected_sell) << "step " << step;
+        }
+    }
+    EXPECT_EQ(book.order_count(), model.size());
 }
