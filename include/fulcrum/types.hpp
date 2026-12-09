@@ -25,6 +25,12 @@ using AccountId = std::uint32_t;
 // makes deterministic replay possible.
 using SequenceNumber = std::uint64_t;
 
+// Simulated time in nanoseconds, carried on each inbound message by the
+// caller (a replay or backtest clock). Used for rate limits only — never
+// for priority — and never read from the wall clock, so replay stays
+// deterministic.
+using Timestamp = std::int64_t;
+
 enum class Side {
     Buy,
     Sell,

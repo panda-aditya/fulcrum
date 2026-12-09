@@ -13,6 +13,7 @@ add_executable(fulcrum_tests
     order_generator_test.cpp
     matching_engine_test.cpp
     position_keeper_test.cpp
+    risk_engine_test.cpp
 )
 target_link_libraries(fulcrum_tests PRIVATE fulcrum_core GTest::gtest_main)
 
