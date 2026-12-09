@@ -6,7 +6,17 @@
 
 namespace fulcrum {
 
-MatchingEngine::MatchingEngine(std::string symbol) : book_(std::move(symbol)) {}
+namespace {
+
+bool crosses(Side side, std::optional<Price> limit_price, Price resting_price) {
+    if (!limit_price) return true; // market order: any price will do
+    return (side == Side::Buy) ? (*limit_price >= resting_price) : (*limit_price <= resting_price);
+}
+
+} // namespace
+
+MatchingEngine::MatchingEngine(std::string symbol, SelfTradePolicy self_trade_policy)
+    : book_(std::move(symbol)), self_trade_policy_(self_trade_policy) {}
 
 MatchingEngine::NewOrderResult MatchingEngine::submit(const NewOrderRequest& request) {
     if (request.quantity == 0) {
@@ -19,26 +29,42 @@ MatchingEngine::NewOrderResult MatchingEngine::submit(const NewOrderRequest& req
     const std::optional<Price> limit_price =
         (request.type == OrderType::Limit) ? std::optional<Price>(request.price) : std::nullopt;
 
+    // Checked before anything happens, so a failed FOK leaves the book
+    // untouched: no trades and no self-trade cancels either.
     if (request.time_in_force == TimeInForce::FOK &&
-        !can_fully_fill(request.side, limit_price, request.quantity)) {
-        return NewOrderResult{{}, 0, /*rejected=*/true};
+        !can_fully_fill(request.account, request.side, limit_price, request.quantity)) {
+        NewOrderResult rejected;
+        rejected.rejected = true;
+        return rejected;
     }
 
-    auto [trades, remaining] =
+    MatchOutcome outcome =
         match_against_book(request.id, request.account, request.side, limit_price, request.quantity);
+
+    NewOrderResult result;
+    result.trades = std::move(outcome.trades);
+    result.self_trade_cancelled = std::move(outcome.self_trade_cancelled);
+
+    if (outcome.stopped_by_self_trade) {
+        // CancelAggressor: the remainder is dropped whatever the order type
+        // or time-in-force. Resting it would cross the account's own order.
+        result.aggressor_cancelled_quantity = outcome.remaining;
+        return result;
+    }
 
     // Market orders never rest — there's no price to rest at, regardless
     // of what time-in-force was requested for them.
     const bool should_rest =
         request.type == OrderType::Limit &&
         request.time_in_force == TimeInForce::GTC &&
-        remaining > 0;
+        outcome.remaining > 0;
 
     if (should_rest) {
-        book_.add_order(request.id, request.account, request.side, request.price, remaining);
+        book_.add_order(request.id, request.account, request.side, request.price, outcome.remaining);
+        result.resting_quantity = outcome.remaining;
     }
 
-    return NewOrderResult{std::move(trades), should_rest ? remaining : 0, /*rejected=*/false};
+    return result;
 }
 
 void MatchingEngine::cancel_order(OrderId id) {
@@ -59,47 +85,63 @@ MatchingEngine::NewOrderResult MatchingEngine::replace_order(OrderId id, Price n
     return submit(request);
 }
 
-bool MatchingEngine::can_fully_fill(Side side, std::optional<Price> limit_price, Quantity quantity) const {
+bool MatchingEngine::can_fully_fill(AccountId account, Side side, std::optional<Price> limit_price,
+                                    Quantity quantity) const {
     const Side opposite = (side == Side::Buy) ? Side::Sell : Side::Buy;
     const auto levels = (opposite == Side::Buy)
         ? book_.bid_levels(std::numeric_limits<std::size_t>::max())
         : book_.ask_levels(std::numeric_limits<std::size_t>::max());
 
+    // Walks orders one by one, in the same price-time priority that
+    // match_against_book uses, because own-account orders must be skipped
+    // (CancelResting) or must end the walk (CancelAggressor).
     Quantity available = 0;
-    for (const auto& [price, qty] : levels) {
-        if (limit_price) {
-            const bool crosses = (side == Side::Buy) ? (*limit_price >= price) : (*limit_price <= price);
-            if (!crosses) break; // levels are best-first; nothing after this crosses either
+    for (const auto& [price, level_quantity] : levels) {
+        if (!crosses(side, limit_price, price)) break; // levels are best-first; nothing after this crosses either
+        for (OrderId resting_id : book_.orders_at(opposite, price)) {
+            const Order& resting = book_.get_order(resting_id);
+            if (resting.account == account) {
+                if (self_trade_policy_ == SelfTradePolicy::CancelAggressor) {
+                    return false; // matching would stop here, before reaching `quantity`
+                }
+                continue; // CancelResting: would be cancelled, contributes nothing
+            }
+            available += resting.quantity;
+            if (available >= quantity) return true;
         }
-        available += qty;
-        if (available >= quantity) return true;
     }
-    return available >= quantity;
+    return false;
 }
 
-std::pair<std::vector<Trade>, Quantity> MatchingEngine::match_against_book(
+MatchingEngine::MatchOutcome MatchingEngine::match_against_book(
     OrderId id, AccountId account, Side side, std::optional<Price> limit_price, Quantity quantity) {
 
-    std::vector<Trade> trades;
+    MatchOutcome outcome;
     const Side opposite = (side == Side::Buy) ? Side::Sell : Side::Buy;
 
     while (quantity > 0) {
         const std::optional<Price> best = (opposite == Side::Buy) ? book_.best_bid() : book_.best_ask();
         if (!best) break;
-
-        if (limit_price) {
-            const bool crosses = (side == Side::Buy) ? (*limit_price >= *best) : (*limit_price <= *best);
-            if (!crosses) break;
-        }
+        if (!crosses(side, limit_price, *best)) break;
 
         const std::optional<OrderId> resting_id = book_.front_at(opposite, *best);
         // Guaranteed non-nullopt: `best` was just read from the book, and
         // nothing else runs between that read and this one.
         const Order resting = book_.get_order(*resting_id);
 
+        if (resting.account == account) {
+            if (self_trade_policy_ == SelfTradePolicy::CancelAggressor) {
+                outcome.stopped_by_self_trade = true;
+                break;
+            }
+            outcome.self_trade_cancelled.push_back(SelfTradeCancel{resting.id, resting.quantity});
+            book_.cancel_order(resting.id);
+            continue;
+        }
+
         const Quantity fill_qty = std::min(quantity, resting.quantity);
 
-        trades.push_back(Trade{
+        outcome.trades.push_back(Trade{
             next_trade_seq_++,
             side == Side::Buy ? id : *resting_id,
             side == Side::Buy ? *resting_id : id,
@@ -114,7 +156,8 @@ std::pair<std::vector<Trade>, Quantity> MatchingEngine::match_against_book(
         quantity -= fill_qty;
     }
 
-    return {trades, quantity};
+    outcome.remaining = quantity;
+    return outcome;
 }
 
 } // namespace fulcrum

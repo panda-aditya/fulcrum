@@ -363,22 +363,45 @@ TEST(MatchingEngineTest, ReplaceOrder_ZeroQuantity_Throws_OriginalStillResting) 
     EXPECT_EQ(engine.book().open_quantity(7, Side::Buy), 50u);
 }
 
-TEST(MatchingEngineTest, OpenQuantity_SumsToBookDepth_AfterRandomMatching) {
-    // Orders from a few accounts cross and partially fill each other. The
-    // per-account counters, summed, must always equal the book's own depth.
+class MatchingEnginePolicyTest : public ::testing::TestWithParam<SelfTradePolicy> {};
+
+INSTANTIATE_TEST_SUITE_P(BothPolicies, MatchingEnginePolicyTest,
+                         ::testing::Values(SelfTradePolicy::CancelResting, SelfTradePolicy::CancelAggressor),
+                         [](const auto& info) {
+                             return info.param == SelfTradePolicy::CancelResting ? "CancelResting"
+                                                                                  : "CancelAggressor";
+                         });
+
+TEST_P(MatchingEnginePolicyTest, RandomMultiAccountMatching_InvariantsHoldAfterEveryEvent) {
+    // Orders from a few accounts cross, partially fill and meet their own
+    // resting orders. After every event:
+    //   - no trade is ever between an account and itself,
+    //   - the book is never left crossed,
+    //   - per-account open quantities sum to the book's depth.
     OrderGenerator::Config config;
     config.random_seed = 123;
     OrderGenerator generator(config);
-    MatchingEngine engine("TEST");
+    MatchingEngine engine("TEST", GetParam());
     constexpr AccountId kAccounts = 4;
+    std::size_t self_trade_events = 0;
 
     for (int i = 0; i < 3000; ++i) {
         auto event = generator.next();
         if (event.type == OrderGenerator::EventType::Add) {
             const AccountId account = static_cast<AccountId>(event.order_id % kAccounts) + 1;
-            engine.submit(limit_order_for(account, event.order_id, event.side, event.price, event.quantity));
+            auto result = engine.submit(limit_order_for(account, event.order_id, event.side, event.price, event.quantity));
+            for (const auto& trade : result.trades) {
+                ASSERT_NE(trade.buy_account, trade.sell_account) << "self-trade at event " << i;
+            }
+            if (!result.self_trade_cancelled.empty() || result.aggressor_cancelled_quantity > 0) {
+                ++self_trade_events;
+            }
         } else if (engine.book().contains(event.order_id)) {
             engine.cancel_order(event.order_id);
+        }
+
+        if (engine.book().best_bid() && engine.book().best_ask()) {
+            ASSERT_LT(*engine.book().best_bid(), *engine.book().best_ask()) << "crossed book at event " << i;
         }
 
         Quantity buy = 0, sell = 0;
@@ -388,5 +411,262 @@ TEST(MatchingEngineTest, OpenQuantity_SumsToBookDepth_AfterRandomMatching) {
         }
         ASSERT_EQ(buy, engine.book().total_depth(Side::Buy)) << "event " << i;
         ASSERT_EQ(sell, engine.book().total_depth(Side::Sell)) << "event " << i;
+    }
+    EXPECT_GT(self_trade_events, 0u) << "the run never exercised self-trade prevention";
+}
+
+TEST_P(MatchingEnginePolicyTest, Determinism_MixedAccounts_IdenticalResults) {
+    OrderGenerator::Config config;
+    config.random_seed = 321;
+    OrderGenerator gen_a(config), gen_b(config);
+    MatchingEngine a("A", GetParam()), b("B", GetParam());
+
+    for (int i = 0; i < 2000; ++i) {
+        auto ea = gen_a.next();
+        auto eb = gen_b.next();
+        if (ea.type == OrderGenerator::EventType::Add) {
+            const AccountId account = static_cast<AccountId>(ea.order_id % 3) + 1;
+            auto ra = a.submit(limit_order_for(account, ea.order_id, ea.side, ea.price, ea.quantity));
+            auto rb = b.submit(limit_order_for(account, eb.order_id, eb.side, eb.price, eb.quantity));
+            ASSERT_EQ(ra.trades.size(), rb.trades.size());
+            for (std::size_t t = 0; t < ra.trades.size(); ++t) {
+                EXPECT_EQ(ra.trades[t].seq, rb.trades[t].seq);
+                EXPECT_EQ(ra.trades[t].buy_order_id, rb.trades[t].buy_order_id);
+                EXPECT_EQ(ra.trades[t].sell_order_id, rb.trades[t].sell_order_id);
+                EXPECT_EQ(ra.trades[t].price, rb.trades[t].price);
+                EXPECT_EQ(ra.trades[t].quantity, rb.trades[t].quantity);
+            }
+            ASSERT_EQ(ra.self_trade_cancelled.size(), rb.self_trade_cancelled.size());
+            for (std::size_t c = 0; c < ra.self_trade_cancelled.size(); ++c) {
+                EXPECT_EQ(ra.self_trade_cancelled[c].order_id, rb.self_trade_cancelled[c].order_id);
+                EXPECT_EQ(ra.self_trade_cancelled[c].quantity, rb.self_trade_cancelled[c].quantity);
+            }
+            EXPECT_EQ(ra.aggressor_cancelled_quantity, rb.aggressor_cancelled_quantity);
+            EXPECT_EQ(ra.resting_quantity, rb.resting_quantity);
+        } else if (a.book().contains(ea.order_id)) {
+            ASSERT_TRUE(b.book().contains(eb.order_id));
+            a.cancel_order(ea.order_id);
+            b.cancel_order(eb.order_id);
+        }
+    }
+    EXPECT_EQ(a.book().bid_levels(1000), b.book().bid_levels(1000));
+    EXPECT_EQ(a.book().ask_levels(1000), b.book().ask_levels(1000));
+}
+
+// --- Self-trade prevention: CancelResting (the default) ---
+
+TEST(SelfTradeTest, DefaultPolicy_IsCancelResting) {
+    MatchingEngine engine("TEST");
+    EXPECT_EQ(engine.self_trade_policy(), SelfTradePolicy::CancelResting);
+}
+
+TEST(SelfTradeTest, CancelResting_OwnOrderAtFront_CancelledThenFillsBehindIt) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelResting);
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 30)); // own, at the front
+    engine.submit(limit_order_for(8, 2, Side::Sell, 10000, 50)); // someone else, behind it
+
+    auto result = engine.submit(limit_order_for(7, 3, Side::Buy, 10000, 40));
+
+    ASSERT_EQ(result.self_trade_cancelled.size(), 1u);
+    EXPECT_EQ(result.self_trade_cancelled[0].order_id, 1u);
+    EXPECT_EQ(result.self_trade_cancelled[0].quantity, 30u);
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.trades[0].sell_order_id, 2u);
+    EXPECT_EQ(result.trades[0].quantity, 40u);
+    EXPECT_EQ(result.aggressor_cancelled_quantity, 0u);
+    EXPECT_FALSE(engine.book().contains(1));
+    EXPECT_EQ(engine.book().open_quantity(7, Side::Sell), 0u);
+    EXPECT_EQ(engine.book().open_quantity(8, Side::Sell), 10u);
+}
+
+TEST(SelfTradeTest, CancelResting_OwnOrderBehindOther_OnlyReachedIfNeeded) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelResting);
+    engine.submit(limit_order_for(8, 1, Side::Sell, 10000, 50)); // someone else, at the front
+    engine.submit(limit_order_for(7, 2, Side::Sell, 10000, 30)); // own, behind it
+
+    // 40 is filled entirely by order 1: the own order is never reached.
+    auto small = engine.submit(limit_order_for(7, 3, Side::Buy, 10000, 40));
+    EXPECT_TRUE(small.self_trade_cancelled.empty());
+    EXPECT_TRUE(engine.book().contains(2));
+
+    // 20 more: 10 from order 1, then the own order is met and cancelled,
+    // and the last 10 rest.
+    auto more = engine.submit(limit_order_for(7, 4, Side::Buy, 10000, 20));
+    ASSERT_EQ(more.trades.size(), 1u);
+    EXPECT_EQ(more.trades[0].quantity, 10u);
+    ASSERT_EQ(more.self_trade_cancelled.size(), 1u);
+    EXPECT_EQ(more.self_trade_cancelled[0].order_id, 2u);
+    EXPECT_EQ(more.resting_quantity, 10u);
+    EXPECT_EQ(*engine.book().best_bid(), 10000);
+    EXPECT_FALSE(engine.book().best_ask().has_value());
+}
+
+TEST(SelfTradeTest, CancelResting_OwnOrdersAcrossLevels_AllCancelledOnTheWay) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelResting);
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 10)); // own
+    engine.submit(limit_order_for(7, 2, Side::Sell, 10005, 10)); // own
+    engine.submit(limit_order_for(8, 3, Side::Sell, 10010, 25)); // other
+    engine.submit(limit_order_for(7, 4, Side::Sell, 10015, 10)); // own, beyond what's needed
+
+    auto result = engine.submit(limit_order_for(7, 5, Side::Buy, 10015, 25));
+
+    ASSERT_EQ(result.self_trade_cancelled.size(), 2u);
+    EXPECT_EQ(result.self_trade_cancelled[0].order_id, 1u);
+    EXPECT_EQ(result.self_trade_cancelled[1].order_id, 2u);
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.trades[0].price, 10010);
+    EXPECT_TRUE(engine.book().contains(4)); // never reached: the order was filled first
+    EXPECT_EQ(result.resting_quantity, 0u);
+}
+
+TEST(SelfTradeTest, CancelResting_GtcRemainderRests_BookNotCrossed) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelResting);
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 30)); // own
+
+    auto result = engine.submit(limit_order_for(7, 2, Side::Buy, 10000, 50));
+
+    EXPECT_TRUE(result.trades.empty());
+    ASSERT_EQ(result.self_trade_cancelled.size(), 1u);
+    EXPECT_EQ(result.resting_quantity, 50u);
+    EXPECT_EQ(*engine.book().best_bid(), 10000);
+    EXPECT_FALSE(engine.book().best_ask().has_value());
+}
+
+TEST(SelfTradeTest, CancelResting_MarketOrder) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelResting);
+    engine.submit(limit_order_for(7, 1, Side::Buy, 10000, 20)); // own
+    engine.submit(limit_order_for(8, 2, Side::Buy, 9995, 20));  // other
+
+    MatchingEngine::NewOrderRequest sell{3, 7, Side::Sell, OrderType::Market, 0, 30, TimeInForce::IOC};
+    auto result = engine.submit(sell);
+
+    ASSERT_EQ(result.self_trade_cancelled.size(), 1u);
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.trades[0].buy_order_id, 2u);
+    EXPECT_EQ(result.trades[0].quantity, 20u);
+    EXPECT_EQ(result.resting_quantity, 0u); // market orders never rest
+}
+
+TEST(SelfTradeTest, CancelResting_Ioc_CancelsOwnAndDropsUnfilled) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelResting);
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 20)); // own
+
+    auto result = engine.submit(limit_order_for(7, 2, Side::Buy, 10000, 20, TimeInForce::IOC));
+
+    EXPECT_TRUE(result.trades.empty());
+    EXPECT_EQ(result.self_trade_cancelled.size(), 1u);
+    EXPECT_EQ(engine.book().order_count(), 0u);
+}
+
+TEST(SelfTradeTest, CancelResting_Fok_PassesOnlyOnOtherAccountsLiquidity) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelResting);
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 30)); // own
+    engine.submit(limit_order_for(8, 2, Side::Sell, 10000, 40)); // other
+
+    // 50 needed; 70 rests in total, but only 40 is someone else's.
+    auto rejected = engine.submit(limit_order_for(7, 3, Side::Buy, 10000, 50, TimeInForce::FOK));
+    EXPECT_TRUE(rejected.rejected);
+    EXPECT_TRUE(rejected.self_trade_cancelled.empty());
+    EXPECT_TRUE(engine.book().contains(1)); // book untouched: no self-trade cancel happened
+    EXPECT_EQ(engine.book().depth_at(Side::Sell, 10000), 70u);
+
+    // 40 is exactly the other account's liquidity: fills, cancelling the own order on the way.
+    auto filled = engine.submit(limit_order_for(7, 4, Side::Buy, 10000, 40, TimeInForce::FOK));
+    EXPECT_FALSE(filled.rejected);
+    ASSERT_EQ(filled.trades.size(), 1u);
+    EXPECT_EQ(filled.trades[0].quantity, 40u);
+    ASSERT_EQ(filled.self_trade_cancelled.size(), 1u);
+    EXPECT_EQ(engine.book().order_count(), 0u);
+}
+
+TEST(SelfTradeTest, CancelResting_Replace_IntoOwnOrder_CancelsResting) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelResting);
+    engine.submit(limit_order_for(7, 1, Side::Buy, 9990, 20));
+    engine.submit(limit_order_for(7, 2, Side::Sell, 10000, 20));
+
+    auto result = engine.replace_order(1, 10000, 20); // now crosses its own sell
+
+    EXPECT_TRUE(result.trades.empty());
+    ASSERT_EQ(result.self_trade_cancelled.size(), 1u);
+    EXPECT_EQ(result.self_trade_cancelled[0].order_id, 2u);
+    EXPECT_EQ(result.resting_quantity, 20u);
+    EXPECT_FALSE(engine.book().contains(2));
+}
+
+// --- Self-trade prevention: CancelAggressor ---
+
+TEST(SelfTradeTest, CancelAggressor_OwnOrderAtFront_NothingTradesNothingRests) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelAggressor);
+    engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 30)); // own, at the front
+    engine.submit(limit_order_for(8, 2, Side::Sell, 10000, 50)); // other, behind it
+
+    auto result = engine.submit(limit_order_for(7, 3, Side::Buy, 10000, 40));
+
+    EXPECT_TRUE(result.trades.empty());
+    EXPECT_TRUE(result.self_trade_cancelled.empty());
+    EXPECT_EQ(result.aggressor_cancelled_quantity, 40u);
+    EXPECT_EQ(result.resting_quantity, 0u);
+    EXPECT_FALSE(engine.book().contains(3));
+    EXPECT_EQ(engine.book().get_order(1).quantity, 30u); // resting order untouched
+    EXPECT_EQ(engine.book().get_order(2).quantity, 50u);
+}
+
+TEST(SelfTradeTest, CancelAggressor_FillsOthersFirst_ThenDropsRemainder_GtcDoesNotRest) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelAggressor);
+    engine.submit(limit_order_for(8, 1, Side::Sell, 10000, 20)); // other
+    engine.submit(limit_order_for(7, 2, Side::Sell, 10005, 30)); // own, next level
+
+    auto result = engine.submit(limit_order_for(7, 3, Side::Buy, 10010, 50));
+
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.trades[0].quantity, 20u);
+    EXPECT_EQ(result.aggressor_cancelled_quantity, 30u);
+    EXPECT_EQ(result.resting_quantity, 0u);
+    // A resting 30 @ 10010 would have crossed the account's own 10005 ask.
+    EXPECT_FALSE(engine.book().best_bid().has_value());
+    EXPECT_EQ(*engine.book().best_ask(), 10005);
+}
+
+TEST(SelfTradeTest, CancelAggressor_MarketOrder) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelAggressor);
+    engine.submit(limit_order_for(7, 1, Side::Buy, 10000, 20)); // own
+
+    MatchingEngine::NewOrderRequest sell{2, 7, Side::Sell, OrderType::Market, 0, 30, TimeInForce::IOC};
+    auto result = engine.submit(sell);
+
+    EXPECT_TRUE(result.trades.empty());
+    EXPECT_EQ(result.aggressor_cancelled_quantity, 30u);
+    EXPECT_TRUE(engine.book().contains(1));
+}
+
+TEST(SelfTradeTest, CancelAggressor_Fok_RejectedIfOwnOrderComesBeforeEnoughLiquidity) {
+    MatchingEngine engine("TEST", SelfTradePolicy::CancelAggressor);
+    engine.submit(limit_order_for(8, 1, Side::Sell, 10000, 20)); // other
+    engine.submit(limit_order_for(7, 2, Side::Sell, 10000, 30)); // own
+    engine.submit(limit_order_for(8, 3, Side::Sell, 10000, 50)); // other, behind the own order
+
+    // 70 of other-account liquidity rests, but matching would stop at the
+    // own order after 20, so a 40 FOK can't complete.
+    auto rejected = engine.submit(limit_order_for(7, 4, Side::Buy, 10000, 40, TimeInForce::FOK));
+    EXPECT_TRUE(rejected.rejected);
+    EXPECT_EQ(rejected.aggressor_cancelled_quantity, 0u);
+    EXPECT_EQ(engine.book().depth_at(Side::Sell, 10000), 100u); // untouched
+
+    // 20 is reachable before the own order: fills.
+    auto filled = engine.submit(limit_order_for(7, 5, Side::Buy, 10000, 20, TimeInForce::FOK));
+    EXPECT_FALSE(filled.rejected);
+    ASSERT_EQ(filled.trades.size(), 1u);
+    EXPECT_EQ(filled.trades[0].sell_order_id, 1u);
+    EXPECT_EQ(filled.aggressor_cancelled_quantity, 0u);
+}
+
+TEST(SelfTradeTest, NoSelfTrade_DifferentAccounts_TradeNormally) {
+    for (auto policy : {SelfTradePolicy::CancelResting, SelfTradePolicy::CancelAggressor}) {
+        MatchingEngine engine("TEST", policy);
+        engine.submit(limit_order_for(7, 1, Side::Sell, 10000, 30));
+        auto result = engine.submit(limit_order_for(8, 2, Side::Buy, 10000, 30));
+        EXPECT_EQ(result.trades.size(), 1u);
+        EXPECT_TRUE(result.self_trade_cancelled.empty());
+        EXPECT_EQ(result.aggressor_cancelled_quantity, 0u);
     }
 }

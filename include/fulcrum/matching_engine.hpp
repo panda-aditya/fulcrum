@@ -15,13 +15,13 @@ namespace fulcrum {
 // price-time priority; whatever's left over rests on the book, or is
 // dropped, depending on order type and time-in-force.
 //
-// Deliberately out of scope here: self-trade prevention (an order is not
-// checked or blocked from matching against another resting order from the
-// same participant). Real venues have this; it's a reasonable later
-// extension, not a Phase 2 correctness requirement.
+// Self-trade prevention: an order never trades against a resting order
+// from its own account. What happens instead is set per engine by
+// SelfTradePolicy (see types.hpp), and reported in NewOrderResult.
 class MatchingEngine {
 public:
-    explicit MatchingEngine(std::string symbol);
+    explicit MatchingEngine(std::string symbol,
+                            SelfTradePolicy self_trade_policy = SelfTradePolicy::CancelResting);
 
     struct NewOrderRequest {
         OrderId id;
@@ -33,10 +33,21 @@ public:
         TimeInForce time_in_force = TimeInForce::GTC;
     };
 
+    // A resting order removed by self-trade prevention, and how much of it
+    // was still resting when it was removed.
+    struct SelfTradeCancel {
+        OrderId order_id;
+        Quantity quantity;
+    };
+
     struct NewOrderResult {
         std::vector<Trade> trades;
-        Quantity resting_quantity;  // > 0 only if some quantity ended up on the book
-        bool rejected;                // true only for an FOK that couldn't be fully filled — nothing happened
+        Quantity resting_quantity = 0;  // > 0 only if some quantity ended up on the book
+        bool rejected = false;          // true only for an FOK that couldn't be fully filled — nothing happened
+        // CancelResting: own resting orders cancelled instead of traded, in the order they were met.
+        std::vector<SelfTradeCancel> self_trade_cancelled;
+        // CancelAggressor: incoming quantity dropped because the next match was against its own account.
+        Quantity aggressor_cancelled_quantity = 0;
     };
 
     // Submits a new order. Throws std::invalid_argument for a duplicate
@@ -57,13 +68,25 @@ public:
     NewOrderResult replace_order(OrderId id, Price new_price, Quantity new_quantity);
 
     const OrderBook& book() const { return book_; }
+    SelfTradePolicy self_trade_policy() const { return self_trade_policy_; }
 
 private:
     OrderBook book_;
+    SelfTradePolicy self_trade_policy_;
     SequenceNumber next_trade_seq_ = 0;
 
-    bool can_fully_fill(Side side, std::optional<Price> limit_price, Quantity quantity) const;
-    std::pair<std::vector<Trade>, Quantity> match_against_book(
+    struct MatchOutcome {
+        std::vector<Trade> trades;
+        Quantity remaining = 0;
+        std::vector<SelfTradeCancel> self_trade_cancelled;
+        bool stopped_by_self_trade = false; // CancelAggressor hit an own order
+    };
+
+    // Must agree exactly with match_against_book about which liquidity an
+    // order can reach: own-account orders never count, and under
+    // CancelAggressor counting stops at the first own order in priority.
+    bool can_fully_fill(AccountId account, Side side, std::optional<Price> limit_price, Quantity quantity) const;
+    MatchOutcome match_against_book(
         OrderId id, AccountId account, Side side, std::optional<Price> limit_price, Quantity quantity);
 };
 

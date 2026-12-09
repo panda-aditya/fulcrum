@@ -49,4 +49,16 @@ enum class TimeInForce {
     FOK,
 };
 
+// What happens when an incoming order would trade against a resting order
+// from the same account. Either way, no trade between the two is created.
+//   CancelResting   — cancel the resting order and keep matching against
+//     whatever is behind it. The default: the newest instruction wins.
+//   CancelAggressor — stop matching and drop the incoming order's
+//     remainder, even for GTC: resting it would cross the account's own
+//     order and leave the book crossed. The resting order is untouched.
+enum class SelfTradePolicy {
+    CancelResting,
+    CancelAggressor,
+};
+
 } // namespace fulcrum
