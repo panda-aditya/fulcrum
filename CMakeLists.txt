@@ -28,6 +28,7 @@ add_library(fulcrum_core
     src/order_book.cpp
     src/order_generator.cpp
     src/matching_engine.cpp
+    src/position_keeper.cpp
 )
 target_include_directories(fulcrum_core PUBLIC include)
 target_compile_features(fulcrum_core PUBLIC cxx_std_20)
