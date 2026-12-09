@@ -9,7 +9,7 @@ It is built to be measured rather than claimed. Every message carries a simulate
 
 ## Status
 
-Phases 1 to 3 are complete: the order book, the matching engine, and pre-trade risk with positions and kill switches. Phase 5, latency benchmarking, is next. See the [roadmap](#roadmap).
+Phases 1, 2, 3 and 5 are complete: the order book, the matching engine, pre-trade risk with positions and kill switches, and a latency benchmark with one measured optimization (see [Performance](#performance)). Phase 4, market data replay, is next. See the [roadmap](#roadmap).
 
 ## What's here
 
@@ -148,6 +148,14 @@ cmake -S . -B build
 cmake --build build
 ```
 
+With the benchmark harness (build it in Release for real numbers):
+
+```bash
+cmake -S . -B build -DFULCRUM_BUILD_BENCH=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+./build/bench/fulcrum_bench --json result.json   # build/bench/Release/fulcrum_bench.exe on Windows
+```
+
 With sanitizers:
 
 ```bash
@@ -174,6 +182,26 @@ The stress test (`tests/venue_stress_test.cpp`) drives 20,000 seeded events acro
 
 It also fails if trades, cancels, replaces, self-trade cancels, kills or any of the main reject reasons never actually happen. A second test hashes every result of a session: the same seed must give the same hash, and a different seed a different one.
 
+## Performance
+
+`fulcrum_bench` times every call into the book, the engine or the venue on one thread, using the CPU's time-stamp counter, over 1,000,000 seeded messages after 100,000 of warmup. Each figure below is the median of 5 repeats. These are service times inside the process, not wire-to-wire latency, and each includes about 20 ns of timer overhead.
+
+Release build, MSVC, AMD Ryzen 9 8945HS laptop on AC power, pinned to one core:
+
+| Workload | What it drives | Throughput | P50 | P90 | P99 | P99.9 |
+|---|---|---|---|---|---|---|
+| `book` | `OrderBook` adds and cancels, no matching | 10.6M calls/s | 110 ns | 140 ns | 210 ns | 531 ns |
+| `engine` | `MatchingEngine`, GTC limit orders and cancels | 3.7M calls/s | 230 ns | 481 ns | 895 ns | 1.5 µs |
+| `engine-fok` | as `engine`, with 20% fill-or-kill | 4.1M calls/s | 190 ns | 441 ns | 843 ns | 1.3 µs |
+| `venue` | the full path: risk check, matching, positions | 2.8M calls/s | 281 ns | 791 ns | 1.4 µs | 2.7 µs |
+| `venue-strict` | the venue with tight limits: 99% rejected | 17.2M calls/s | 80 ns | 110 ns | 311 ns | 943 ns |
+
+In `venue`, an order that trades takes 683 ns at P50 and 1.6 µs at P99. One that rests without trading takes 271 ns at P50.
+
+**The optimization.** The first baseline showed `engine-fok` at 34.7k calls/s against 3.4M for `engine`. A fill-or-kill that couldn't fill took 159 µs at P50: the check that decides whether it can fill added up every resting order on the opposite side of the book first. It now walks orders best first and stops once the answer is known. `engine-fok` went from 34.7k to 4.1M calls/s, and that P50 from 159 µs to 70 ns. Every replay and benchmark hash is unchanged, so the same orders are accepted and filled. The other workloads send no fill-or-kill orders. Run back to back against the old build, `venue` stays within 1%.
+
+The full tables, the build and machine details, the paired before/after runs, and how to reproduce them are in [`bench/results/`](bench/results/README.md). Linux/GCC numbers aren't there yet.
+
 ## Run the demo
 
 ```bash
@@ -199,7 +227,9 @@ fulcrum/
 │   └── order_generator.hpp
 ├── src/                      # implementation
 ├── apps/demo.cpp             # runnable walkthrough
-├── tests/                    # GoogleTest suite, including stress and determinism
+├── tests/                    # GoogleTest suite, including stress, determinism and golden replay hashes
+├── bench/                    # fulcrum_bench: workloads, latency histogram, TSC stopwatch
+│   └── results/              # published baseline and after runs
 ├── .github/workflows/ci.yml  # plain + sanitizer builds
 └── CMakeLists.txt
 ```
@@ -217,7 +247,7 @@ fulcrum/
 * [x] **Phase 2, matching engine**: limit/market, GTC/IOC/FOK, trade generation, replace, deterministic replay of identical input
 * [x] **Phase 3, risk and positions**: accounts, self-trade prevention, average-cost P&L, pre-trade risk with typed rejects, venue API, kill switches, multi-account stress and determinism tests
 * [ ] **Phase 4, market data replay**: recorded L2 data replayed deterministically against the venue
-* [ ] **Phase 5, benchmarking**: latency histograms (P50/P99/P99.9) under synthetic load, and one measured optimization pass with before/after numbers
+* [x] **Phase 5, benchmarking**: per-call latency histograms and throughput for five workloads, golden replay hashes, and one measured optimization (fill-or-kill check, 118× on its workload)
 * [ ] **Phase 6, broker adapter**: the same risk engine and position keeper in front of a broker's paper-trading API
 
 ## License
