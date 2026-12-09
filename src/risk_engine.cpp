@@ -17,6 +17,7 @@ std::int64_t checked_abs(std::int64_t v) {
 
 const char* to_string(RejectReason reason) {
     switch (reason) {
+        case RejectReason::PriceOutOfRange:  return "PriceOutOfRange";
         case RejectReason::UnknownAccount:   return "UnknownAccount";
         case RejectReason::KillSwitch:       return "KillSwitch";
         case RejectReason::RateLimited:      return "RateLimited";

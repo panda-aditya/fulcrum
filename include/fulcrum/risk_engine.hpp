@@ -13,6 +13,7 @@ namespace fulcrum {
 // order and the first failure is the one reported, so the same input
 // always gives the same reason.
 enum class RejectReason {
+    PriceOutOfRange,  // |price| above the venue's max_abs_price (checked by Venue, before any risk check)
     UnknownAccount,   // account was never registered (fail closed)
     KillSwitch,       // account's or global kill switch is engaged
     RateLimited,      // too many orders in the account's rate window

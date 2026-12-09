@@ -30,6 +30,7 @@ add_library(fulcrum_core
     src/matching_engine.cpp
     src/position_keeper.cpp
     src/risk_engine.cpp
+    src/venue.cpp
 )
 target_include_directories(fulcrum_core PUBLIC include)
 target_compile_features(fulcrum_core PUBLIC cxx_std_20)
