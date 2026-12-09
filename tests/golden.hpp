@@ -8,9 +8,12 @@
 // OrderGenerator uses std::uniform_int_distribution,
 // std::exponential_distribution and std::bernoulli_distribution, which the
 // C++ standard leaves implementation-defined. MSVC's STL and libstdc++
-// turn the same seed into different event streams, so each has its own
-// value. A missing value on either of those is a failure, so a new pin
-// can't be forgotten; any other library has none and the tests skip.
+// may turn the same seed into different event streams, so each has its
+// own value. Today, with these seeds, both give the same streams and so
+// the same values, but nothing guarantees that will last.
+//
+// A missing value on either library is a failure, so a new pin can't be
+// forgotten. Any other library has no values and the tests skip.
 //
 // Re-pinning is only right when behaviour is meant to change, or when a
 // standard library update changes one of those distributions. In both
@@ -35,8 +38,8 @@ inline constexpr std::optional<std::uint64_t> kEngineSession = 0xe11a4e5f26d38dc
 #elif defined(__GLIBCXX__)
 inline constexpr const char* kLibrary = "libstdc++";
 inline constexpr bool kKnownLibrary = true;
-inline constexpr std::optional<std::uint64_t> kVenueSession = std::nullopt;
-inline constexpr std::optional<std::uint64_t> kEngineSession = std::nullopt;
+inline constexpr std::optional<std::uint64_t> kVenueSession = 0x05c374538657a2daULL;
+inline constexpr std::optional<std::uint64_t> kEngineSession = 0xe11a4e5f26d38dc0ULL;
 #else
 inline constexpr const char* kLibrary = "unknown standard library";
 inline constexpr bool kKnownLibrary = false;
