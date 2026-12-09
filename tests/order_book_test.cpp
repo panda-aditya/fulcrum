@@ -432,3 +432,20 @@ TEST(OrderBookTest, StressTest_OpenQuantity_MatchesBruteForceAfterEveryOperation
     }
     EXPECT_EQ(book.order_count(), model.size());
 }
+
+TEST(OrderBookTest, RestingOrders_InSequenceOrder_AndOrdersOfAccount) {
+    OrderBook book("TEST");
+    book.add_order(30, 7, Side::Buy, 10000, 10);
+    book.add_order(10, 8, Side::Sell, 10010, 10);
+    book.add_order(20, 7, Side::Sell, 10020, 10);
+    book.modify_order(30, 9995, 10); // reprice: loses priority, gets a new (later) seq
+
+    auto all = book.resting_orders();
+    ASSERT_EQ(all.size(), 3u);
+    EXPECT_EQ(all[0].id, 10u);
+    EXPECT_EQ(all[1].id, 20u);
+    EXPECT_EQ(all[2].id, 30u);
+    EXPECT_EQ(book.orders_of(7), (std::vector<OrderId>{20, 30}));
+    EXPECT_EQ(book.orders_of(8), (std::vector<OrderId>{10}));
+    EXPECT_TRUE(book.orders_of(9).empty());
+}

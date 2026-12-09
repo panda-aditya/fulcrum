@@ -84,6 +84,14 @@ public:
     // copying a whole level just to read its first element.
     std::optional<OrderId> front_at(Side side, Price price) const;
 
+    // Every resting order, in arrival (sequence) order. O(n log n): for
+    // mass cancels and test invariants, not the hot path. Sorted by seq so
+    // the result never depends on hash-map iteration order.
+    std::vector<Order> resting_orders() const;
+
+    // `account`'s resting order ids, in arrival (sequence) order.
+    std::vector<OrderId> orders_of(AccountId account) const;
+
     // Up to `max_levels` price levels, best first, as (price, total qty).
     std::vector<std::pair<Price, Quantity>> bid_levels(std::size_t max_levels = 10) const;
     std::vector<std::pair<Price, Quantity>> ask_levels(std::size_t max_levels = 10) const;

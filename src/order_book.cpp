@@ -1,5 +1,6 @@
 #include "fulcrum/order_book.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace fulcrum {
@@ -165,6 +166,22 @@ std::optional<OrderId> OrderBook::front_at(Side side, Price price) const {
     auto it = asks_.find(price);
     if (it == asks_.end() || it->second.empty()) return std::nullopt;
     return it->second.front();
+}
+
+std::vector<Order> OrderBook::resting_orders() const {
+    std::vector<Order> result;
+    result.reserve(orders_.size());
+    for (const auto& [id, location] : orders_) result.push_back(location.order);
+    std::sort(result.begin(), result.end(), [](const Order& a, const Order& b) { return a.seq < b.seq; });
+    return result;
+}
+
+std::vector<OrderId> OrderBook::orders_of(AccountId account) const {
+    std::vector<OrderId> ids;
+    for (const Order& order : resting_orders()) {
+        if (order.account == account) ids.push_back(order.id);
+    }
+    return ids;
 }
 
 std::vector<std::pair<Price, Quantity>> OrderBook::bid_levels(std::size_t max_levels) const {

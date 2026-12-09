@@ -38,6 +38,18 @@ struct VenueConfig {
 // edge (RiskEngine::market_protection_price), so they can't fill against
 // stale quotes beyond what risk approved.
 //
+// Kill switches: an engaged switch rejects new and replace orders with
+// RejectReason::KillSwitch and cancels the account's resting orders, in
+// arrival order. Cancels still work. Switches are engaged by hand
+// (per account or global) or automatically when an account's total P&L
+// at the last trade price reaches −max_loss. The loss check is
+// message-granular: it runs after each message that traded, over every
+// account that has ever had a fill, in ascending account id — so a trade
+// between two accounts can trip a third account's limit through the mark.
+// Fills inside a single message all complete first; that exposure was
+// already approved by the worst-case position check when those orders
+// were entered. Switches stay engaged until disengaged by hand.
+//
 // Fail-stop: per-account limits are checked at registration so that no
 // single trade can overflow the books. If cumulative realized P&L over a
 // very long run still overflows int64, the venue halts: that message
@@ -71,6 +83,10 @@ public:
         Quantity resting_quantity = 0;
         std::vector<MatchingEngine::SelfTradeCancel> self_trade_cancelled;
         Quantity aggressor_cancelled_quantity = 0;
+        // Accounts whose loss limit this message tripped, ascending, and the
+        // resting orders cancelled because of it, in the order cancelled.
+        std::vector<AccountId> killed_accounts;
+        std::vector<OrderId> kill_cancelled;
     };
 
     // Throws std::invalid_argument for an invalid config.
@@ -94,6 +110,16 @@ public:
     // remaining quantity taken out of the account's open exposure. If
     // risk refuses, the original order stays exactly as it was.
     Result replace(OrderId id, AccountId account, Price new_price, Quantity new_quantity, Timestamp now);
+
+    // Kill switches. Engaging cancels the affected resting orders and
+    // returns their ids in the order cancelled. Disengaging lets new
+    // orders through again; cancelled orders stay cancelled. Throw
+    // std::invalid_argument for an unregistered account.
+    std::vector<OrderId> engage_kill_switch(AccountId account);
+    void disengage_kill_switch(AccountId account);
+    std::vector<OrderId> engage_global_kill_switch();
+    void disengage_global_kill_switch();
+    bool kill_switch_engaged(AccountId account) const { return risk_.kill_switch_engaged(account); }
 
     // Last trade price, else the integer mid of a two-sided book
     // (bid + (ask − bid) / 2), else the configured seed.
@@ -119,6 +145,8 @@ private:
     bool price_in_range(Price price) const;
     RiskEngine::Snapshot snapshot_for(AccountId account, std::optional<OrderId> replacing) const;
     void record(Result& result, MatchingEngine::NewOrderResult&& engine_result);
+    void check_loss_limits(Result& result);
+    std::vector<OrderId> cancel_all_of(AccountId account);
 };
 
 const char* to_string(Venue::Status status);

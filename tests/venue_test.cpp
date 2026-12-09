@@ -331,3 +331,128 @@ TEST(VenueTest, AccountingOverflow_HaltsVenue_EveryLaterMessageRefused) {
     EXPECT_EQ(venue.submit(buy(id++, A, 0, 1), t++).status, Venue::Status::Halted);
     EXPECT_EQ(venue.cancel(1, A, t++).status, Venue::Status::Halted);
 }
+
+// --- kill switches ---
+
+namespace {
+
+constexpr AccountId C = 3;
+
+Venue venue_with_losses(std::int64_t max_loss_a, Price band = 2000) {
+    Venue venue("TEST", default_config());
+    auto limits = default_limits();
+    limits.price_band_ticks = band;
+    auto a_limits = limits;
+    a_limits.max_loss = max_loss_a;
+    venue.register_account(A, a_limits);
+    venue.register_account(B, limits);
+    venue.register_account(C, limits);
+    return venue;
+}
+
+} // namespace
+
+TEST(VenueKillSwitchTest, Manual_CancelsRestingInArrivalOrder_RejectsNew_DisengageRestores) {
+    auto venue = venue_with();
+    venue.submit(buy(5, A, 9990, 10), 0);
+    venue.submit(sell(3, B, 10020, 10), 1);
+    venue.submit(sell(4, A, 10030, 10), 2);
+    venue.submit(buy(2, A, 9980, 10), 3);
+
+    auto cancelled = venue.engage_kill_switch(A);
+    EXPECT_EQ(cancelled, (std::vector<OrderId>{5, 4, 2})); // arrival order, B's order untouched
+    EXPECT_TRUE(venue.book().contains(3));
+    EXPECT_TRUE(venue.book().orders_of(A).empty());
+    EXPECT_TRUE(venue.kill_switch_engaged(A));
+
+    auto refused = venue.submit(buy(6, A, 9990, 10), 4);
+    EXPECT_EQ(refused.reject_reason, RejectReason::KillSwitch);
+    EXPECT_EQ(venue.submit(buy(7, B, 9990, 10), 5).status, Venue::Status::Accepted); // others unaffected
+
+    venue.disengage_kill_switch(A);
+    EXPECT_EQ(venue.submit(buy(8, A, 9990, 10), 6).status, Venue::Status::Accepted);
+    EXPECT_FALSE(venue.book().contains(5)); // cancelled orders stay cancelled
+
+    EXPECT_THROW(venue.engage_kill_switch(99), std::invalid_argument);
+}
+
+TEST(VenueKillSwitchTest, Global_CancelsEverything_RejectsEveryone) {
+    auto venue = venue_with();
+    venue.submit(buy(1, A, 9990, 10), 0);
+    venue.submit(sell(2, B, 10020, 10), 1);
+
+    auto cancelled = venue.engage_global_kill_switch();
+    EXPECT_EQ(cancelled, (std::vector<OrderId>{1, 2}));
+    EXPECT_EQ(venue.book().order_count(), 0u);
+    EXPECT_EQ(venue.submit(buy(3, B, 9990, 10), 2).reject_reason, RejectReason::KillSwitch);
+
+    venue.disengage_global_kill_switch();
+    EXPECT_EQ(venue.submit(buy(4, B, 9990, 10), 3).status, Venue::Status::Accepted);
+}
+
+TEST(VenueKillSwitchTest, Auto_UnrelatedTradeMovesMark_KillsThirdAccount) {
+    auto venue = venue_with_losses(/*max_loss_a=*/5000);
+    venue.submit(sell(1, B, 10000, 10), 0);
+    venue.submit(buy(2, A, 10000, 10), 1);  // A long 10 @ 10000
+    venue.submit(buy(3, A, 9000, 5), 2);    // A also has a resting bid
+
+    // B and C trade at 9500. A isn't involved, but the mark moves and A is
+    // now down 10 × 500 = 5000: its limit.
+    venue.submit(sell(4, B, 9500, 5), 3);
+    auto result = venue.submit(buy(5, C, 9500, 5), 4);
+
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.killed_accounts, (std::vector<AccountId>{A}));
+    EXPECT_EQ(result.kill_cancelled, (std::vector<OrderId>{3}));
+    EXPECT_FALSE(venue.book().contains(3)); // gone before the next message
+    EXPECT_TRUE(venue.kill_switch_engaged(A));
+    EXPECT_FALSE(venue.kill_switch_engaged(B));
+    EXPECT_FALSE(venue.kill_switch_engaged(C));
+    EXPECT_EQ(venue.submit(sell(6, A, 9500, 10), 5).reject_reason, RejectReason::KillSwitch);
+}
+
+TEST(VenueKillSwitchTest, Auto_IsMessageGranular_SweepOfOneAccountCompletes) {
+    auto venue = venue_with_losses(/*max_loss_a=*/1000, /*band=*/300);
+    venue.submit(buy(1, B, 10000, 10), 0);
+    venue.submit(sell(2, A, 10000, 10), 1);  // A short 10 @ 10000
+    venue.submit(sell(3, A, 10100, 10), 2);
+    venue.submit(sell(4, A, 10200, 10), 3);
+
+    // C sweeps both of A's asks in one message. After the first fill alone
+    // A would be at -1000 (its limit), but the check runs once the message
+    // is done, so both fills happen.
+    auto result = venue.submit(buy(5, C, 10200, 20), 4);
+    ASSERT_EQ(result.trades.size(), 2u);
+    EXPECT_EQ(result.trades[0].price, 10100);
+    EXPECT_EQ(result.trades[1].price, 10200);
+    EXPECT_EQ(result.killed_accounts, (std::vector<AccountId>{A}));
+    EXPECT_EQ(venue.positions().position(A), -30);
+    EXPECT_EQ(venue.positions().total_pnl(A, 10200), -3000);
+}
+
+TEST(VenueKillSwitchTest, Auto_CancelsRemainderThatRestedInTheSameMessage) {
+    auto venue = venue_with_losses(/*max_loss_a=*/10000);
+    venue.submit(sell(1, B, 10000, 10), 0);
+    venue.submit(buy(2, A, 10000, 10), 1);  // A long 10 @ 10000
+    venue.submit(sell(3, B, 9000, 5), 2);
+
+    // A buys 20 @ 9000: 5 fill at 9000, marking A's 15 at 9000, down
+    // 10000 — its limit. The 15 that rested is cancelled by the kill.
+    auto result = venue.submit(buy(4, A, 9000, 20), 3);
+    ASSERT_EQ(result.trades.size(), 1u);
+    EXPECT_EQ(result.resting_quantity, 15u);
+    EXPECT_EQ(result.killed_accounts, (std::vector<AccountId>{A}));
+    EXPECT_EQ(result.kill_cancelled, (std::vector<OrderId>{4}));
+    EXPECT_FALSE(venue.book().contains(4));
+    EXPECT_EQ(venue.book().open_quantity(A, Side::Buy), 0u);
+}
+
+TEST(VenueKillSwitchTest, Auto_NotTrippedAboveLimit) {
+    auto venue = venue_with_losses(/*max_loss_a=*/5001);
+    venue.submit(sell(1, B, 10000, 10), 0);
+    venue.submit(buy(2, A, 10000, 10), 1);
+    venue.submit(sell(3, B, 9500, 5), 2);
+    auto result = venue.submit(buy(4, C, 9500, 5), 3); // A at -5000, limit 5001
+    EXPECT_TRUE(result.killed_accounts.empty());
+    EXPECT_FALSE(venue.kill_switch_engaged(A));
+}

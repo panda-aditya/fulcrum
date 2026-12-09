@@ -224,6 +224,58 @@ void Venue::record(Result& result, MatchingEngine::NewOrderResult&& engine_resul
             return;
         }
     }
+
+    if (!result.trades.empty()) check_loss_limits(result);
+}
+
+void Venue::check_loss_limits(Result& result) {
+    // The mark is the last trade price, which may have just moved every
+    // open position, so every account with fills is revalued — not only
+    // the ones that traded. std::map order: ascending account id.
+    const Price mark = *last_trade_price_;
+    for (AccountId account : positions_.accounts()) {
+        if (!risk_.is_registered(account) || risk_.kill_switch_engaged(account)) continue;
+        std::int64_t pnl = 0;
+        try {
+            pnl = positions_.total_pnl(account, mark);
+        } catch (const std::overflow_error&) {
+            halted_ = true;
+            result.status = Status::Halted;
+            return;
+        }
+        if (pnl <= -risk_.limits(account).max_loss) {
+            risk_.engage_kill_switch(account);
+            result.killed_accounts.push_back(account);
+            for (OrderId id : cancel_all_of(account)) result.kill_cancelled.push_back(id);
+        }
+    }
+}
+
+std::vector<OrderId> Venue::cancel_all_of(AccountId account) {
+    std::vector<OrderId> ids = engine_.book().orders_of(account); // arrival order
+    for (OrderId id : ids) engine_.cancel_order(id);
+    return ids;
+}
+
+std::vector<OrderId> Venue::engage_kill_switch(AccountId account) {
+    risk_.engage_kill_switch(account); // throws if unregistered
+    return cancel_all_of(account);
+}
+
+void Venue::disengage_kill_switch(AccountId account) {
+    risk_.disengage_kill_switch(account);
+}
+
+std::vector<OrderId> Venue::engage_global_kill_switch() {
+    risk_.engage_global_kill_switch();
+    std::vector<OrderId> ids;
+    for (const Order& order : engine_.book().resting_orders()) ids.push_back(order.id); // arrival order
+    for (OrderId id : ids) engine_.cancel_order(id);
+    return ids;
+}
+
+void Venue::disengage_global_kill_switch() {
+    risk_.disengage_global_kill_switch();
 }
 
 } // namespace fulcrum

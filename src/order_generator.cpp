@@ -1,5 +1,7 @@
 #include "fulcrum/order_generator.hpp"
 
+#include <cmath>
+
 namespace fulcrum {
 
 OrderGenerator::OrderGenerator(Config config)
@@ -9,23 +11,28 @@ OrderGenerator::OrderGenerator(Config config)
       price_offset_dist_(-config.price_band, config.price_band),
       quantity_dist_(config.min_quantity, config.max_quantity),
       side_dist_(0.5),
-      cancel_dist_(config.cancel_probability) {}
+      cancel_dist_(config.cancel_probability),
+      account_rng_(config.random_seed ^ 0x9E3779B97F4A7C15ULL),
+      account_dist_(1, config.account_count == 0 ? 1 : config.account_count) {}
 
 OrderGenerator::Event OrderGenerator::next() {
-    current_time_ += interarrival_dist_(rng_);
+    const double interarrival = interarrival_dist_(rng_);
+    current_time_ += interarrival;
+    // Accumulated as an integer so it is exactly non-decreasing.
+    current_time_ns_ += static_cast<Timestamp>(std::llround(interarrival * 1e9));
 
     const bool want_cancel = cancel_dist_(rng_) && !live_orders_.empty();
 
     if (want_cancel) {
         std::uniform_int_distribution<std::size_t> pick(0, live_orders_.size() - 1);
         const std::size_t index = pick(rng_);
-        const OrderId id = live_orders_[index];
+        const auto [id, owner] = live_orders_[index];
 
         // Swap-and-pop: O(1) removal, order doesn't matter for this vector.
         live_orders_[index] = live_orders_.back();
         live_orders_.pop_back();
 
-        return Event{EventType::Cancel, current_time_, id, Side::Buy, 0, 0};
+        return Event{EventType::Cancel, current_time_, id, Side::Buy, 0, 0, owner, current_time_ns_};
     }
 
     const OrderId id = next_order_id_++;
@@ -33,9 +40,11 @@ OrderGenerator::Event OrderGenerator::next() {
     const Price price = config_.start_mid_price + price_offset_dist_(rng_);
     const Quantity quantity = quantity_dist_(rng_);
 
-    live_orders_.push_back(id);
+    const AccountId account = account_dist_(account_rng_);
 
-    return Event{EventType::Add, current_time_, id, side, price, quantity};
+    live_orders_.emplace_back(id, account);
+
+    return Event{EventType::Add, current_time_, id, side, price, quantity, account, current_time_ns_};
 }
 
 } // namespace fulcrum

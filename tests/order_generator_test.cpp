@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <unordered_map>
 #include <unordered_set>
 
 using namespace fulcrum;
@@ -106,5 +107,48 @@ TEST(OrderGeneratorTest, TimestampsAreNonDecreasing) {
         auto event = generator.next();
         EXPECT_GE(event.timestamp_seconds, last_time);
         last_time = event.timestamp_seconds;
+    }
+}
+
+TEST(OrderGeneratorTest, Accounts_InRange_CancelCarriesOwner_SequenceUnchangedByAccountCount) {
+    OrderGenerator::Config one;
+    one.random_seed = 5;
+    OrderGenerator::Config many = one;
+    many.account_count = 4;
+    OrderGenerator a(one), b(many);
+
+    std::unordered_map<OrderId, AccountId> owner;
+    bool saw_other_account = false;
+    for (int i = 0; i < 2000; ++i) {
+        auto ea = a.next();
+        auto eb = b.next();
+        // Accounts come from their own stream: everything else is identical.
+        ASSERT_EQ(ea.type, eb.type);
+        ASSERT_EQ(ea.order_id, eb.order_id);
+        ASSERT_EQ(ea.price, eb.price);
+        ASSERT_EQ(ea.quantity, eb.quantity);
+        ASSERT_EQ(ea.timestamp_ns, eb.timestamp_ns);
+        EXPECT_EQ(ea.account, 1u);
+        ASSERT_GE(eb.account, 1u);
+        ASSERT_LE(eb.account, 4u);
+        if (eb.account != 1) saw_other_account = true;
+        if (eb.type == OrderGenerator::EventType::Add) {
+            owner[eb.order_id] = eb.account;
+        } else {
+            ASSERT_EQ(eb.account, owner.at(eb.order_id));
+        }
+    }
+    EXPECT_TRUE(saw_other_account);
+}
+
+TEST(OrderGeneratorTest, TimestampNs_NonDecreasing_AndTracksSeconds) {
+    OrderGenerator gen(OrderGenerator::Config{});
+    Timestamp last = 0;
+    for (int i = 0; i < 1000; ++i) {
+        auto e = gen.next();
+        ASSERT_GE(e.timestamp_ns, last);
+        last = e.timestamp_ns;
+        // Rounded per step, so it can drift from seconds by at most 0.5 ns a step.
+        EXPECT_NEAR(static_cast<double>(e.timestamp_ns), e.timestamp_seconds * 1e9, 0.5 * (i + 1) + 1);
     }
 }
