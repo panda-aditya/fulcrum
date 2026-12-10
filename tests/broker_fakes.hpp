@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -30,10 +31,13 @@ public:
     bool feed_down = false;
     bool baseline_down = false;
     bool cancel_down = false;
+    bool cancel_refused = false;       // answers 422 but leaves the order live
     std::size_t page_size = 100;
     bool ignore_cursor = false;        // a buggy feed that resends from the start
     std::int64_t extra_position = 0;   // position the broker holds from outside the adapter
     std::size_t extra_open_orders = 0;
+    std::string hidden_open_order;                // left out of the baseline's open orders
+    std::function<void()> before_baseline;        // runs once, at the next baseline
     std::vector<std::string> log;
 
     struct Order {
@@ -67,6 +71,14 @@ public:
     void foreign_fill(const std::string& sym, Side side, Quantity qty, Price price) {
         feed.push_back(Fill{next_activity_id(), "outside-" + std::to_string(++outside_), sym, side, price, qty});
     }
+    // A fill reported against one of the broker's orders, on any side.
+    void fill_on(const std::string& broker_id, Side side, Quantity qty, Price price) {
+        feed.push_back(Fill{next_activity_id(), broker_id, symbol, side, price, qty});
+    }
+    // An activity the gateway could not read beyond its id and symbol.
+    void unreadable_fill(const std::string& sym) {
+        feed.push_back(Fill{next_activity_id(), "o", sym, Side::Buy, 0, 0, "fractional quantity"});
+    }
     void set_status(const std::string& client_id, BrokerOrderStatus status) {
         orders.at(client_id).report.status = status;
     }
@@ -98,6 +110,7 @@ public:
     CancelResponse cancel(const std::string& broker_order_id) override {
         log.push_back("cancel " + broker_order_id);
         if (cancel_down) return CancelResponse{Outcome::Ambiguous, ""};
+        if (cancel_refused) return CancelResponse{Outcome::Rejected, "order is not cancelable"};
         auto it = client_of.find(broker_order_id);
         if (it == client_of.end()) return CancelResponse{Outcome::Rejected, "order not found"};
         Order& o = orders.at(it->second);
@@ -130,14 +143,25 @@ public:
     Baseline baseline(const std::string& sym) override {
         log.push_back("baseline " + sym);
         if (baseline_down) return Baseline{};
-        Baseline b{Outcome::Ok, extra_position, extra_open_orders, feed.empty() ? "" : feed.back().activity_id};
+        if (before_baseline) {
+            auto hook = std::move(before_baseline);
+            before_baseline = nullptr;
+            hook();
+        }
+        Baseline b{Outcome::Ok, extra_position, {}, feed.empty() ? "" : feed.back().activity_id};
+        for (std::size_t i = 0; i < extra_open_orders; ++i) {
+            b.open_orders.push_back(OrderReport{"outside-order-" + std::to_string(i), "outside-" + std::to_string(i),
+                                                sym, Side::Buy, 100, 0, BrokerOrderStatus::New});
+        }
         for (const Fill& f : feed) {
             if (f.symbol != sym) continue;
             b.position += f.side == Side::Buy ? static_cast<std::int64_t>(f.quantity)
                                               : -static_cast<std::int64_t>(f.quantity);
         }
         for (const auto& [id, o] : orders) {
-            if (o.report.symbol == sym && !is_terminal(o.report.status)) ++b.open_orders;
+            if (o.report.symbol == sym && !is_terminal(o.report.status) && id != hidden_open_order) {
+                b.open_orders.push_back(o.report);
+            }
         }
         return b;
     }

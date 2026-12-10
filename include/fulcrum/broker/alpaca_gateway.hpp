@@ -22,18 +22,20 @@ struct AlpacaConfig {
 //
 // Answers are mapped conservatively: anything that may have taken effect
 // is Ambiguous, never Rejected.
-//   submit   200 with a matching order -> Ok; 4xx -> Rejected (the order
-//            was refused before it existed); 5xx, a transport failure or
-//            an unreadable 200 -> Ambiguous.
+//   submit   200 with a matching order -> Ok; 4xx other than 408 ->
+//            Rejected (the order was refused before it existed); 408, 5xx,
+//            a transport failure or an unreadable 200 -> Ambiguous.
 //   cancel   200/204 -> Ok; 404/422 (no such order, or not cancelable)
 //            -> Rejected; 429, 5xx, transport -> Ambiguous, so it's retried.
 //   lookup   200 -> Ok; 404 -> Rejected (the broker never got it);
 //            anything else -> Ambiguous.
 //   fills    GET /v2/account/activities/FILL, direction=asc, paged with
 //            page_token = the last activity id read.
-//   baseline the symbol's position (404 means flat), its open orders, and
-//            the account's newest fill id (direction=desc, page_size=1).
-// It never throws.
+//   baseline the account's newest fill id (direction=desc, page_size=1),
+//            the symbol's position (404 means flat) and open orders, then
+//            the newest fill id again; retried if a fill landed in between.
+// Broker error text is cut to printable ASCII and has the configured keys
+// removed before it is returned. It never throws.
 class AlpacaGateway : public BrokerGateway {
 public:
     AlpacaGateway(AlpacaConfig config, HttpTransport& transport);
@@ -55,6 +57,9 @@ private:
 
     HttpRequest request(const char* method, std::string url, std::string body = {}) const;
     std::optional<HttpResponse> send(const HttpRequest& request);
+    std::optional<std::string> newest_fill_id(); // nullopt if it can't be read
+    // The broker's error text, with the configured keys removed.
+    std::string safe_message(const std::string& body) const;
 };
 
 // Percent-encodes everything but unreserved characters (RFC 3986).

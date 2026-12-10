@@ -126,14 +126,26 @@ std::vector<Fill> parse_fills(const json& activities) {
         if (a.contains("activity_type") && text_field(a, "activity_type") != "FILL") {
             throw std::invalid_argument("alpaca: non-fill activity in the fill feed");
         }
+        // The id and symbol must be readable: without them the activity
+        // can't be placed in the feed or scoped, and the page is refused.
         Fill f;
         f.activity_id = text_field(a, "id");
-        f.broker_order_id = text_field(a, "order_id");
         f.symbol = text_field(a, "symbol");
-        f.side = parse_side(text_field(a, "side"));
-        f.price = decimal::parse_price(text_field(a, "price"));
-        f.quantity = decimal::parse_quantity(text_field(a, "qty"));
-        if (f.quantity == 0) throw std::invalid_argument("alpaca: fill of zero shares");
+        // The rest may not fit what the adapter can represent (a
+        // fractional share, an out-of-range price). The fill is still
+        // returned, with the reason, so the adapter decides: skip it for
+        // another symbol, halt on it for its own.
+        try {
+            f.broker_order_id = text_field(a, "order_id");
+            f.side = parse_side(text_field(a, "side"));
+            f.price = decimal::parse_price(text_field(a, "price"));
+            f.quantity = decimal::parse_quantity(text_field(a, "qty"));
+            if (f.quantity == 0) throw std::invalid_argument("fill of zero shares");
+        } catch (const std::exception& e) {
+            f.price = 0;
+            f.quantity = 0;
+            f.problem = e.what();
+        }
         fills.push_back(std::move(f));
     }
     return fills;
@@ -159,14 +171,25 @@ Quote parse_latest_quote(const json& response) {
 }
 
 std::string error_message(std::string_view body) {
+    std::string message(body);
     try {
         const json j = parse_json_exact(body);
         if (j.is_object() && j.contains("message") && j.at("message").is_string()) {
-            return j.at("message").get<std::string>();
+            message = j.at("message").get<std::string>();
         }
     } catch (const std::invalid_argument&) {
     }
-    return std::string(body);
+    // Only printable ASCII, and not much of it: this text is journalled and
+    // printed.
+    std::string out;
+    for (char c : message) {
+        if (out.size() == 200) {
+            out += "...";
+            break;
+        }
+        out += (c >= 0x20 && c < 0x7f) ? c : '?';
+    }
+    return out;
 }
 
 } // namespace fulcrum::broker::alpaca

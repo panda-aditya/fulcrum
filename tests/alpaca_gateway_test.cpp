@@ -152,22 +152,107 @@ TEST(AlpacaGateway, FillsAreReadOldestFirstWithPageTokens) {
     EXPECT_EQ(g.fills_after("x").outcome, Outcome::Ambiguous);
 }
 
-TEST(AlpacaGateway, Baseline) {
+const std::string kNewest =
+    R"([{"id":"20240102::z","order_id":"o","symbol":"AAPL","side":"sell","price":"1","qty":"1"}])";
+const std::string kNewer =
+    R"([{"id":"20240102::zz","order_id":"o","symbol":"SPY","side":"buy","price":"1","qty":"1"}])";
+
+TEST(AlpacaGateway, BaselineIsBracketedByTheNewestFill) {
     ScriptedTransport t;
     AlpacaGateway g(config(), t);
-    t.script = {HttpResponse{404, R"({"code":40410000,"message":"position does not exist"})"},
-                HttpResponse{200, R"([{"id":"x"}])"},
-                HttpResponse{200, R"([{"id":"20240102::z","order_id":"o","symbol":"AAPL","side":"sell","price":"1","qty":"1"}])"}};
-    EXPECT_EQ(g.baseline("SPY"), (Baseline{Outcome::Ok, 0, 1, "20240102::z"}));
-    EXPECT_EQ(t.requests[0].url, kBase + "/v2/positions/SPY");
-    EXPECT_EQ(t.requests[1].url, kBase + "/v2/orders?status=open&limit=500&symbols=SPY");
-    EXPECT_EQ(t.requests[2].url, kBase + "/v2/account/activities/FILL?direction=desc&page_size=1");
+    t.script = {HttpResponse{200, kNewest},
+                HttpResponse{404, R"({"code":40410000,"message":"position does not exist"})"},
+                HttpResponse{200, "[" + order_json("someone") + "]"},
+                HttpResponse{200, kNewest}};
+    const Baseline b = g.baseline("SPY");
+    ASSERT_EQ(b.outcome, Outcome::Ok);
+    EXPECT_EQ(b.position, 0);
+    ASSERT_EQ(b.open_orders.size(), 1u);
+    EXPECT_EQ(b.open_orders[0].client_order_id, "someone");
+    EXPECT_EQ(b.last_fill_id, "20240102::z");
+    const std::string newest = kBase + "/v2/account/activities/FILL?direction=desc&page_size=1";
+    EXPECT_EQ(t.requests[0].url, newest);
+    EXPECT_EQ(t.requests[1].url, kBase + "/v2/positions/SPY");
+    EXPECT_EQ(t.requests[2].url, kBase + "/v2/orders?status=open&limit=500&symbols=SPY");
+    EXPECT_EQ(t.requests[3].url, newest);
 
-    t.script = {HttpResponse{200, R"({"symbol":"SPY","qty":"-3","side":"short"})"}, HttpResponse{200, "[]"},
-                HttpResponse{200, "[]"}};
-    EXPECT_EQ(g.baseline("SPY"), (Baseline{Outcome::Ok, -3, 0, ""}));
-    t.script = {HttpResponse{200, R"({"symbol":"SPY","qty":"-3"})"}, std::nullopt};
+    t.script = {HttpResponse{200, "[]"}, HttpResponse{200, R"({"symbol":"SPY","qty":"-3","side":"short"})"},
+                HttpResponse{200, "[]"}, HttpResponse{200, "[]"}};
+    EXPECT_EQ(g.baseline("SPY"), (Baseline{Outcome::Ok, -3, {}, ""}));
+    t.script = {HttpResponse{200, "[]"}, HttpResponse{200, R"({"symbol":"SPY","qty":"-3"})"}, std::nullopt};
     EXPECT_EQ(g.baseline("SPY").outcome, Outcome::Ambiguous);
+}
+
+TEST(AlpacaGateway, BaselineRetriesWhenAFillLandsDuringIt) {
+    ScriptedTransport t;
+    AlpacaGateway g(config(), t);
+    // Flat, then an order fills between the position and the second read.
+    t.script = {HttpResponse{200, kNewest}, HttpResponse{404, "{}"}, HttpResponse{200, "[]"},
+                HttpResponse{200, kNewer},  // moved: try again
+                HttpResponse{200, kNewer},  HttpResponse{200, R"({"symbol":"SPY","qty":"1"})"},
+                HttpResponse{200, "[]"},    HttpResponse{200, kNewer}};
+    EXPECT_EQ(g.baseline("SPY"), (Baseline{Outcome::Ok, 1, {}, "20240102::zz"}));
+
+    // An account that keeps trading: give up rather than guess.
+    t.requests.clear();
+    t.script.clear();
+    for (int i = 0; i < 3; ++i) {
+        t.script.push_back(HttpResponse{200, i % 2 ? kNewer : kNewest});
+        t.script.push_back(HttpResponse{404, "{}"});
+        t.script.push_back(HttpResponse{200, "[]"});
+        t.script.push_back(HttpResponse{200, i % 2 ? kNewest : kNewer});
+    }
+    EXPECT_EQ(g.baseline("SPY").outcome, Outcome::Ambiguous);
+    EXPECT_EQ(t.requests.size(), 12u);
+}
+
+TEST(AlpacaGateway, BaselineRefusesOpenOrdersItCannotAccountFor) {
+    ScriptedTransport t;
+    AlpacaGateway g(config(), t);
+    // A notional order has no qty.
+    t.script = {HttpResponse{200, "[]"}, HttpResponse{404, "{}"},
+                HttpResponse{200, R"([{"id":"n","client_order_id":"x","symbol":"SPY","side":"buy",)"
+                                  R"("qty":null,"notional":"100","filled_qty":"0","status":"new"}])"}};
+    EXPECT_EQ(g.baseline("SPY").outcome, Outcome::Ambiguous);
+}
+
+TEST(AlpacaGateway, AnUnreadableFillKeepsItsIdAndSymbol) {
+    ScriptedTransport t;
+    AlpacaGateway g(config(), t);
+    t.script = {HttpResponse{200, R"([
+        {"id":"a1","order_id":"o1","symbol":"AAPL","side":"buy","price":"190.1","qty":"0.5"},
+        {"id":"a2","order_id":"o2","symbol":"SPY","side":"buy","price":"450.1","qty":"1"}])"}};
+    const FillPage page = g.fills_after("");
+    ASSERT_EQ(page.outcome, Outcome::Ok);
+    ASSERT_EQ(page.fills.size(), 2u);
+    EXPECT_EQ(page.fills[0].activity_id, "a1");
+    EXPECT_EQ(page.fills[0].symbol, "AAPL");
+    EXPECT_FALSE(page.fills[0].problem.empty());
+    EXPECT_TRUE(page.fills[1].problem.empty());
+    EXPECT_EQ(page.fills[1].quantity, 1u);
+}
+
+TEST(AlpacaGateway, ErrorTextNeverCarriesTheKeys) {
+    ScriptedTransport t;
+    AlpacaGateway g(config(), t);
+    t.script = {HttpResponse{403, R"({"message":"key PKTESTKEY with secret TESTSECRET is not allowed"})"},
+                HttpResponse{422, "proxy says: TESTSECRET\n\x01"},
+                HttpResponse{404, std::string(1000, 'x')}};
+    const SubmitResponse r = g.submit(intent(1'000'000));
+    EXPECT_EQ(r.outcome, Outcome::Rejected);
+    EXPECT_EQ(r.message, "key [redacted] with secret [redacted] is not allowed");
+    const CancelResponse c = g.cancel("oid-1");
+    EXPECT_EQ(c.message.find("TESTSECRET"), std::string::npos);
+    EXPECT_NE(c.message.find("[redacted]"), std::string::npos);
+    EXPECT_LE(g.cancel("oid-1").message.size(), 203u);
+}
+
+TEST(AlpacaGateway, A408SubmitIsAmbiguous) {
+    ScriptedTransport t;
+    AlpacaGateway g(config(), t);
+    t.script = {HttpResponse{408, "timeout"}, HttpResponse{429, R"({"message":"rate limit"})"}};
+    EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Ambiguous);
+    EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Rejected); // refused before it existed
 }
 
 TEST(AlpacaGateway, LatestQuoteFromTheDataApi) {

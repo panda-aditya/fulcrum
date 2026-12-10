@@ -92,9 +92,9 @@ bool BrokerAdapter::start(Timestamp now) {
         start_failure_ = "the broker's position and open orders could not be read";
         return false;
     }
-    if (b.position != 0 || b.open_orders != 0) {
+    if (b.position != 0 || !b.open_orders.empty()) {
         start_failure_ = "the broker shows position " + std::to_string(b.position) + " and " +
-                         std::to_string(b.open_orders) + " open orders for " + config_.symbol +
+                         std::to_string(b.open_orders.size()) + " open orders for " + config_.symbol +
                          "; start flat with none open";
         return false;
     }
@@ -119,9 +119,9 @@ bool BrokerAdapter::reconcile(Timestamp now) {
         return false;
     }
     const std::int64_t position = positions_.position(config_.account);
-    if (b.position != position || b.open_orders != live_count()) {
+    if (b.position != position || b.open_orders.size() != live_count()) {
         start_failure_ = "the broker shows position " + std::to_string(b.position) + " and " +
-                         std::to_string(b.open_orders) + " open orders; the adapter has " +
+                         std::to_string(b.open_orders.size()) + " open orders; the adapter has " +
                          std::to_string(position) + " and " + std::to_string(live_count());
         return false;
     }
@@ -482,7 +482,7 @@ void BrokerAdapter::read_fills() {
 
 void BrokerAdapter::book(const Fill& fill) {
     booked_fill_ids_.insert(fill.activity_id);
-    if (halted_ || fill.price <= 0 || fill.price > config_.max_abs_price) {
+    if (halted_ || !fill.problem.empty() || fill.price <= 0 || fill.price > config_.max_abs_price) {
         halted_ = true;
         unbooked_fills_.push_back(fill);
         return;

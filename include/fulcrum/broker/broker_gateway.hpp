@@ -62,6 +62,10 @@ struct Fill {
     Side side = Side::Buy;
     Price price = 0;
     Quantity quantity = 0;
+    // Non-empty when the activity's id and symbol were read but the rest
+    // could not be (a fractional or out-of-range quantity, a bad price): it
+    // is still a real execution, so the adapter must see it.
+    std::string problem;
 
     bool operator==(const Fill&) const = default;
 };
@@ -108,8 +112,11 @@ struct FillPage {
 struct Baseline {
     Outcome outcome = Outcome::Ambiguous;
     std::int64_t position = 0;  // signed shares
-    std::size_t open_orders = 0; // orders for the symbol that can still fill
-    std::string last_fill_id;    // the account's newest fill activity, empty if none
+    std::vector<OrderReport> open_orders; // orders for the symbol that can still fill
+    // The account's newest fill activity (empty if none), read both before
+    // and after the position and open orders and the same both times, so
+    // no fill lands between the snapshot and the cursor.
+    std::string last_fill_id;
 
     bool operator==(const Baseline&) const = default;
 };

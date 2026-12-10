@@ -68,10 +68,17 @@ TEST(AlpacaMessages, ParsesFillsWithSubPennyPrices) {
 
 TEST(AlpacaMessages, RejectsBadFills) {
     EXPECT_THROW(parse_fills(parse_json_exact(R"({"id":"x"})")), std::invalid_argument);
-    EXPECT_THROW(parse_fills(parse_json_exact(R"([{"id":"x","order_id":"o","symbol":"S","side":"buy","price":"1.00001","qty":"1"}])")),
-                 std::invalid_argument);
-    EXPECT_THROW(parse_fills(parse_json_exact(R"([{"id":"x","order_id":"o","symbol":"S","side":"buy","price":"1","qty":"0.5"}])")),
-                 std::invalid_argument);
+    // Readable id and symbol, unreadable rest: kept, with the reason.
+    const auto bad_price = parse_fills(parse_json_exact(
+        R"([{"id":"x","order_id":"o","symbol":"S","side":"buy","price":"1.00001","qty":"1"}])"));
+    ASSERT_EQ(bad_price.size(), 1u);
+    EXPECT_FALSE(bad_price[0].problem.empty());
+    EXPECT_EQ(bad_price[0].quantity, 0u);
+    const auto fractional = parse_fills(
+        parse_json_exact(R"([{"id":"x","order_id":"o","symbol":"S","side":"buy","price":"1","qty":"0.5"}])"));
+    EXPECT_FALSE(fractional.at(0).problem.empty());
+    EXPECT_THROW(parse_fills(parse_json_exact(R"([{"order_id":"o","symbol":"S","side":"buy","price":"1","qty":"1"}])")),
+                 std::invalid_argument); // no id
     EXPECT_THROW(parse_fills(parse_json_exact(R"([{"id":"x","activity_type":"DIV","order_id":"o","symbol":"S","side":"buy","price":"1","qty":"1"}])")),
                  std::invalid_argument);
     // A JSON number where Alpaca sends text still parses exactly.

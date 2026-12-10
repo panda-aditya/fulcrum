@@ -459,3 +459,31 @@ TEST_F(BrokerAdapterTest, QuoteValidation) {
 
 } // namespace
 } // namespace fulcrum::broker
+
+namespace fulcrum::broker {
+namespace {
+
+// --------------------------------------------------------- review-2 fixes
+
+TEST_F(BrokerAdapterTest, UnreadableFillForAnotherSymbolIsSkipped) {
+    broker.unreadable_fill("AAPL");
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 3, k100);
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 3);
+    EXPECT_FALSE(adapter->halted());
+    EXPECT_EQ(adapter->state().fill_cursor, broker.feed.back().activity_id);
+}
+
+TEST_F(BrokerAdapterTest, UnreadableFillForThisSymbolHalts) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.unreadable_fill("SPY");
+    poll();
+    EXPECT_TRUE(adapter->halted());
+    ASSERT_EQ(adapter->state().unbooked_fills.size(), 1u);
+    EXPECT_EQ(adapter->state().unbooked_fills[0].problem, "fractional quantity");
+    EXPECT_EQ(buy(2, 1).refusal, Refusal::Halted);
+}
+
+} // namespace
+} // namespace fulcrum::broker

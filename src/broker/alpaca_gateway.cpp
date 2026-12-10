@@ -9,7 +9,16 @@ namespace fulcrum::broker {
 namespace {
 
 bool ok_status(long status) { return status == 200 || status == 201 || status == 204; }
-bool client_error(long status) { return status >= 400 && status < 500; }
+// A 4xx is the broker refusing the request before acting on it, except a
+// 408: the request timed out on the way and may still be processed.
+bool definite_refusal(long status) { return status >= 400 && status < 500 && status != 408; }
+
+void replace_all(std::string& text, const std::string& needle, const char* with) {
+    if (needle.empty()) return;
+    for (std::size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at)) {
+        text.replace(at, needle.size(), with);
+    }
+}
 
 } // namespace
 
@@ -45,6 +54,13 @@ HttpRequest AlpacaGateway::request(const char* method, std::string url, std::str
     return r;
 }
 
+std::string AlpacaGateway::safe_message(const std::string& body) const {
+    std::string message = alpaca::error_message(body);
+    replace_all(message, config_.secret_key, "[redacted]");
+    replace_all(message, config_.key_id, "[redacted]");
+    return message;
+}
+
 std::optional<HttpResponse> AlpacaGateway::send(const HttpRequest& request) {
     try {
         return transport_.send(request);
@@ -72,8 +88,8 @@ SubmitResponse AlpacaGateway::submit(const OrderIntent& intent) {
         }
         return SubmitResponse{Outcome::Ambiguous, "", ""}; // accepted, but we can't read what
     }
-    if (client_error(response->status)) {
-        return SubmitResponse{Outcome::Rejected, "", alpaca::error_message(response->body)};
+    if (definite_refusal(response->status)) {
+        return SubmitResponse{Outcome::Rejected, "", safe_message(response->body)};
     }
     return SubmitResponse{Outcome::Ambiguous, "", ""};
 }
@@ -84,7 +100,7 @@ CancelResponse AlpacaGateway::cancel(const std::string& broker_order_id) {
     if (!response) return CancelResponse{Outcome::Ambiguous, ""};
     if (ok_status(response->status)) return CancelResponse{Outcome::Ok, ""};
     if (response->status == 404 || response->status == 422) {
-        return CancelResponse{Outcome::Rejected, alpaca::error_message(response->body)};
+        return CancelResponse{Outcome::Rejected, safe_message(response->body)};
     }
     return CancelResponse{Outcome::Ambiguous, ""};
 }
@@ -119,36 +135,55 @@ FillPage AlpacaGateway::fills_after(const std::string& after) {
     }
 }
 
-Baseline AlpacaGateway::baseline(const std::string& symbol) {
-    Baseline b{Outcome::Ambiguous, 0, 0, ""};
+std::optional<std::string> AlpacaGateway::newest_fill_id() {
+    const auto response =
+        send(request("GET", config_.trading_url + "/v2/account/activities/FILL?direction=desc&page_size=1"));
+    if (!response || !ok_status(response->status)) return std::nullopt;
     try {
-        const auto position = send(request("GET", config_.trading_url + "/v2/positions/" + url_encode(symbol)));
-        if (!position) return b;
-        if (position->status == 404) {
-            b.position = 0; // no position
-        } else if (ok_status(position->status)) {
-            b.position = alpaca::parse_position(parse_json_exact(position->body));
-        } else {
-            return b;
-        }
-
-        const auto orders = send(request("GET", config_.trading_url + "/v2/orders?status=open&limit=500&symbols=" +
-                                                    url_encode(symbol)));
-        if (!orders || !ok_status(orders->status)) return b;
-        const auto open = parse_json_exact(orders->body);
-        if (!open.is_array()) return b;
-        b.open_orders = open.size();
-
-        const auto newest = send(request(
-            "GET", config_.trading_url + "/v2/account/activities/FILL?direction=desc&page_size=1"));
-        if (!newest || !ok_status(newest->status)) return b;
-        const auto fills = alpaca::parse_fills(parse_json_exact(newest->body));
-        b.last_fill_id = fills.empty() ? "" : fills.front().activity_id;
-        b.outcome = Outcome::Ok;
-        return b;
+        const auto fills = alpaca::parse_fills(parse_json_exact(response->body));
+        return fills.empty() ? std::string() : fills.front().activity_id;
     } catch (const std::exception&) {
-        return Baseline{Outcome::Ambiguous, 0, 0, ""};
+        return std::nullopt;
     }
+}
+
+Baseline AlpacaGateway::baseline(const std::string& symbol) {
+    // Newest fill id, position, open orders, newest fill id again. If a fill
+    // landed in between, the position and the cursor may disagree: try
+    // again, and give up as Ambiguous if the account keeps trading.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const auto before = newest_fill_id();
+        if (!before) return Baseline{};
+        Baseline b{Outcome::Ok, 0, {}, *before};
+        try {
+            const auto position =
+                send(request("GET", config_.trading_url + "/v2/positions/" + url_encode(symbol)));
+            if (!position) return Baseline{};
+            if (position->status == 404) {
+                b.position = 0; // no position
+            } else if (ok_status(position->status)) {
+                b.position = alpaca::parse_position(parse_json_exact(position->body));
+            } else {
+                return Baseline{};
+            }
+
+            const auto orders = send(request(
+                "GET", config_.trading_url + "/v2/orders?status=open&limit=500&symbols=" + url_encode(symbol)));
+            if (!orders || !ok_status(orders->status)) return Baseline{};
+            const auto open = parse_json_exact(orders->body);
+            if (!open.is_array() || open.size() >= 500) return Baseline{}; // can't be sure it's all of them
+            for (const auto& o : open) {
+                OrderReport report = alpaca::parse_order(o);
+                if (report.symbol == symbol) b.open_orders.push_back(std::move(report));
+            }
+        } catch (const std::exception&) {
+            return Baseline{}; // e.g. a fractional or notional order the adapter can't account for
+        }
+        const auto after = newest_fill_id();
+        if (!after) return Baseline{};
+        if (*after == *before) return b;
+    }
+    return Baseline{};
 }
 
 std::optional<alpaca::Quote> AlpacaGateway::latest_quote(const std::string& symbol) {

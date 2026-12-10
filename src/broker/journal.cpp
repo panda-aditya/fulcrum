@@ -68,6 +68,12 @@ OrderReport report_from(const json& j) {
                        status_from(j.at("status"))};
 }
 
+json reports_json(const std::vector<OrderReport>& reports) {
+    json out = json::array();
+    for (const OrderReport& r : reports) out.push_back(report_json(r));
+    return out;
+}
+
 // A gateway answer that can't be read back is a corrupt journal.
 template <class F>
 auto parse_result(const json& j, F f) {
@@ -125,7 +131,8 @@ json to_json(const FillPage& p) {
                          {"symbol", f.symbol},
                          {"side", side_name(f.side)},
                          {"price", f.price},
-                         {"qty", f.quantity}});
+                         {"qty", f.quantity},
+                         {"problem", f.problem}});
     }
     return {{"outcome", to_string(p.outcome)}, {"fills", fills}, {"more", p.more}};
 }
@@ -133,7 +140,7 @@ json to_json(const FillPage& p) {
 json to_json(const Baseline& b) {
     return {{"outcome", to_string(b.outcome)},
             {"position", b.position},
-            {"open_orders", b.open_orders},
+            {"open_orders", reports_json(b.open_orders)},
             {"last_fill_id", b.last_fill_id}};
 }
 
@@ -164,7 +171,8 @@ FillPage fill_page_from(const json& j) {
         for (const json& f : x.at("fills")) {
             p.fills.push_back(Fill{f.at("id").get<std::string>(), f.at("order_id").get<std::string>(),
                                    f.at("symbol").get<std::string>(), side_from(f.at("side")),
-                                   f.at("price").get<Price>(), f.at("qty").get<Quantity>()});
+                                   f.at("price").get<Price>(), f.at("qty").get<Quantity>(),
+                                   f.at("problem").get<std::string>()});
         }
         return p;
     });
@@ -172,8 +180,10 @@ FillPage fill_page_from(const json& j) {
 
 Baseline baseline_from(const json& j) {
     return parse_result(j, [](const json& x) {
-        return Baseline{outcome_from(x.at("outcome")), x.at("position").get<std::int64_t>(),
-                        x.at("open_orders").get<std::size_t>(), x.at("last_fill_id").get<std::string>()};
+        Baseline b{outcome_from(x.at("outcome")), x.at("position").get<std::int64_t>(), {},
+                   x.at("last_fill_id").get<std::string>()};
+        for (const json& o : x.at("open_orders")) b.open_orders.push_back(report_from(o));
+        return b;
     });
 }
 

@@ -27,7 +27,9 @@ Side parse_side(std::string_view side); // "buy", "sell", "sell_short"
 // An order object (from POST /v2/orders, GET /v2/orders/...).
 OrderReport parse_order(const nlohmann::json& order);
 
-// The array from GET /v2/account/activities/FILL.
+// The array from GET /v2/account/activities/FILL. Throws if an activity
+// has no readable id or symbol; any other field that can't be read leaves
+// the fill with price and quantity 0 and the reason in Fill::problem.
 std::vector<Fill> parse_fills(const nlohmann::json& activities);
 
 // The signed position from GET /v2/positions/{symbol}.
@@ -44,7 +46,9 @@ struct Quote {
 // are JSON numbers, which parse_json_exact keeps as text.
 Quote parse_latest_quote(const nlohmann::json& response);
 
-// The "message" of an error body, or the body itself if it isn't JSON.
+// The "message" of an error body, or the body itself if it isn't JSON;
+// printable ASCII only, at most 200 characters. AlpacaGateway also removes
+// the configured keys from it.
 std::string error_message(std::string_view body);
 
 } // namespace fulcrum::broker::alpaca
