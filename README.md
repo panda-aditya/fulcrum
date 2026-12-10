@@ -26,7 +26,7 @@ All six phases are complete: the order book, the matching engine, pre-trade risk
 
 Also:
 
-* **364 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, the stress and determinism tests described below, and fault-injection tests that make memory allocations fail to check the order book is left exactly as it was.
+* **375 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, the stress and determinism tests described below, and fault-injection tests that make memory allocations fail to check the order book is left exactly as it was.
 * **CI on every push.** A plain GCC build, an AddressSanitizer + UndefinedBehaviorSanitizer build and an MSVC build on Windows, and all three must pass.
 
 ## What the venue looks like
@@ -301,6 +301,8 @@ export APCA_API_SECRET_KEY=...
 ```
 
 The endpoint is fixed to `paper-api.alpaca.markets`. Keys are read from the environment, sent only as request headers, and kept out of the journal and the output. Each run writes a new journal and never overwrites an old one, since after a failed run it is the record needed to recover.
+
+A run on a paper account in SPY on 2026-12-10, before the open: with the quote at $718.33 bid and $718.53 ask, it sent a 1-share buy limit at $682.41 (5% below the bid). It replaced the order at $682.40 by cancelling it and, once Alpaca confirmed the cancel, sending the new one, then cancelled that. Alpaca reported both orders cancelled with nothing filled, the fills feed was empty at every poll, and the account ended flat with nothing open. The journal has 29 entries; rebuilding an adapter from that file alone, with Alpaca's recorded answers, gives the same state.
 
 ## Run the demo
 
