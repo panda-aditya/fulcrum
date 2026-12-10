@@ -57,8 +57,9 @@ SmokeReport run_smoke_session(AlpacaGateway& gateway, const SmokeOptions& option
 // so it is never overwritten.
 bool open_new_journal(const std::string& path, std::ofstream& out);
 
-// A per-run id, "<seconds>-<8 random hex digits>", for journal names and
-// client_order_id prefixes: unique even for runs started the same second.
+// A per-run id, "<seconds>-<16 random hex digits>", for journal names and
+// client_order_id prefixes: unique even for runs started the same second
+// (64 random bits, so a collision is not a practical concern).
 // It is kept in the journal's configuration entry.
 std::string new_run_id(Timestamp now);
 

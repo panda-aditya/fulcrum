@@ -229,7 +229,8 @@ TEST(SmokeSession, RunIdsDifferWithinTheSameSecond) {
     const std::string a = new_run_id(1'700'000'000'123'456'789);
     const std::string b = new_run_id(1'700'000'000'987'654'321);
     EXPECT_EQ(a.substr(0, 11), "1700000000-");
-    EXPECT_EQ(a.size(), 19u);
+    EXPECT_EQ(a.size(), 27u); // 16 hex digits
+    EXPECT_EQ(a.find_first_not_of("0123456789abcdef", 11), std::string::npos);
     EXPECT_NE(a, b);
 }
 
