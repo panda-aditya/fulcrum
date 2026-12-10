@@ -641,6 +641,12 @@ void Replayer::apply(const Message& message, const BookRow& row, std::size_t lin
             feed_size_.erase(it);
         } else {
             it->second -= std::min(it->second, message.size);
+            // Gone in the feed and gone here: nothing left to compare.
+            const auto internal = feed_to_internal_.find(message.order_id);
+            if (it->second == 0 &&
+                (internal == feed_to_internal_.end() || !venue_ref().book().contains(internal->second))) {
+                feed_size_.erase(it);
+            }
         }
     }
     if (!config_.complete) resync(row, message.time, line, false);
@@ -909,7 +915,7 @@ void Replayer::close_sweep() {
     const Sweep& s = *sweep_;
     // The sweep's messages say what each order it named has left. Where we
     // still hold more (an earlier guess left the wrong orders resting with
-    // the right depth), the extra is someone else's: it goes to the back.
+    // the right depth), the extra goes to orders a guess cut (realign).
     std::set<std::pair<Side, Price>> prices;
     for (const auto& entry : s.named) {
         if (auto a = anonymous_by_id_.find(entry.first); a != anonymous_by_id_.end()) {
@@ -941,6 +947,9 @@ void Replayer::close_sweep() {
 // moves from the first to the second, keeping depth and queue order: the
 // level is resubmitted in order from the first order that changes.
 void Replayer::realign(Side side, Price price, Timestamp time, std::size_t line) {
+    // A complete file has no guesses to repair: any difference is the
+    // replay's own and stays visible.
+    if (config_.complete) return;
     struct Slot {
         OrderId internal;
         std::optional<OrderId> feed;
@@ -968,20 +977,19 @@ void Replayer::realign(Side side, Price price, Timestamp time, std::size_t line)
         }
         slots.push_back(slot);
     }
-    Quantity move = std::min(surplus, deficit);
+    const Quantity move = std::min(surplus, deficit);
     if (move == 0) return;
     add_volume(stats_.feed_size_corrected, move, line);
-    // Take from the orders held beyond their messages, front first (those
-    // block the queue), and give to cut orders, front first.
-    Quantity take = move, give = move;
+    // Orders held beyond their messages come down to what the messages leave
+    // them: the messages can only overstate what an order holds. Cut orders
+    // get back as much, front first.
+    Quantity give = move;
     for (Slot& slot : slots) {
         if (!slot.feed) continue;
         const auto size = feed_size_.find(*slot.feed);
         if (size == feed_size_.end()) continue;
-        if (take > 0 && slot.have > size->second) {
-            const Quantity t = std::min(take, slot.have - size->second);
-            slot.want -= t;
-            take -= t;
+        if (slot.have > size->second) {
+            slot.want = size->second;
         } else if (give > 0 && slot.have < size->second && trimmed_.count(*slot.feed) != 0) {
             const Quantity g = std::min({give, size->second - slot.have, trimmed_.at(*slot.feed).quantity});
             slot.want += g;
@@ -1008,6 +1016,12 @@ void Replayer::realign(Side side, Price price, Timestamp time, std::size_t line)
         } else if (auto id = rest_anonymous(side, price, slot.want, time, line); id && slot.exposed) {
             exposed_anonymous_.insert(*id);
         }
+    }
+    // The rest of what they held belongs to someone, but not to them and not
+    // to a cut order: unknown liquidity at the back, marked as having been
+    // out of view, so a fill that takes it is not judged.
+    if (surplus > move) {
+        if (auto id = rest_anonymous(side, price, surplus - move, time, line)) exposed_anonymous_.insert(*id);
     }
 }
 
