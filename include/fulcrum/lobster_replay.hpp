@@ -12,7 +12,6 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 // Replays a LOBSTER message file through a Venue and checks the book
@@ -150,11 +149,13 @@ private:
     std::map<std::pair<Side, Price>, OrderId> anonymous_;
     std::unordered_map<OrderId, std::pair<Side, Price>> anonymous_by_id_;
     // Feed ids of known orders the venue removed before the feed did (a
-    // wrong fill, a kill switch, self-trade prevention). An entry is
-    // retired when the feed deletes the order or reuses its id, so this
-    // holds at most one entry per such order. Lookups only, never
-    // iterated, so the unordered containers can't affect any result.
-    std::unordered_set<OrderId> removed_early_;
+    // wrong fill, a kill switch, self-trade prevention), with the quantity
+    // the feed still thinks rests when that is known. An entry is retired
+    // when the feed deletes the order, executes or cancels the rest of it,
+    // or reuses its id, so it lasts only while the feed still refers to
+    // the order. Lookups only, never iterated, so the unordered container
+    // can't affect any result.
+    std::unordered_map<OrderId, std::optional<Quantity>> removed_early_;
 
     Venue& venue_ref();
     OrderId allocate(std::size_t line);
@@ -165,7 +166,8 @@ private:
     void check_time(Timestamp time, std::size_t line);
     void record(const Venue::Result& result, std::size_t line);
     void release_gone(const Venue::Result& result, std::optional<OrderId> expected);
-    void release(OrderId internal, bool early);
+    void release(OrderId internal, bool early, std::optional<Quantity> feed_remaining = std::nullopt);
+    void retire_stale(const Message& message);
 
     void submit(const Message& message, std::size_t line);
     void cancel_part(const Message& message, const Target& target, bool is_delete, std::size_t line);

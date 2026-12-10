@@ -243,6 +243,47 @@ TEST(LobsterReplay, FirstMessageIsCountedLikeAnyOther) {
         replay_strings("1.0,4,7,5,100,1\n", "9999999999,0,100,10\n").stats;
     EXPECT_EQ(exec.executions_in_first_message, 1u);
     EXPECT_EQ(execution_total(exec), 1u);
+    EXPECT_FALSE(fully_agreed(exec)); // nothing was checked, so it can't count as agreeing
+}
+
+TEST(LobsterReplay, ExecutionBehindABetterRestingPriceIsAContradiction) {
+    // A bid at 100 rests from before the file. An execution of an unknown
+    // bid at 99, beyond the one-level view, would still have had to wait
+    // for 100 to fill first.
+    const std::string messages =
+        "1.0,7,0,0,-1,-1\n"
+        "1.1,4,55,5,99,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,100,10\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.executions_contradicted, 1u);
+    EXPECT_EQ(s.executions_unobservable, 0u);
+    EXPECT_EQ(s.first_problem_line, 2u);
+    EXPECT_EQ(s.rows_agreed_before_divergence, 0u);
+}
+
+TEST(LobsterReplay, StaleEntryIsRetiredWhenTheFeedExecutesTheRest) {
+    // A wrong fill removes order 1. The feed then executes all 10 of it
+    // (stale), after which nothing of order 1 is left: a later delete of
+    // its id is no longer stale, it contradicts the data.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,1,2,10,100,1\n"
+        "1.2,4,2,10,100,1\n"
+        "1.3,4,1,10,100,1\n"
+        "1.4,3,1,10,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,100,20\n"
+        "9999999999,0,100,10\n"
+        "9999999999,0,-9999999999,0\n"
+        "9999999999,0,-9999999999,0\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.executions_wrong, 1u);
+    EXPECT_EQ(s.executions_stale, 1u);
+    EXPECT_EQ(s.stale, 0u);
+    EXPECT_EQ(s.contradicted, 1u);
 }
 
 TEST(LobsterReplay, VolumeTotalsDoNotWrap) {

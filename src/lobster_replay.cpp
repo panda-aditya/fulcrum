@@ -57,7 +57,8 @@ void add_volume(Quantity& total, Quantity size, std::size_t line) {
 } // namespace
 
 bool fully_agreed(const ReplayStats& s) {
-    return s.rows_agreed == s.rows_scored && s.executions_wrong == 0 && s.executions_unobservable == 0 &&
+    return s.rows_agreed == s.rows_scored && s.executions_in_first_message == 0 && s.executions_wrong == 0 &&
+           s.executions_unobservable == 0 &&
            s.executions_contradicted == 0 && s.executions_stale == 0 && s.executions_rejected == 0 &&
            s.outside_known_depth == 0 && s.contradicted == 0 && s.stale == 0 && s.inconsistent == 0 &&
            s.crossing_submits_skipped == 0 && s.venue_rejects == 0;
@@ -158,10 +159,10 @@ void Replayer::record(const Venue::Result& result, std::size_t line) {
 
 // Forgets an order that has left the book. `early` means the venue removed
 // it before the feed said so, so later feed events for it are stale.
-void Replayer::release(OrderId internal, bool early) {
+void Replayer::release(OrderId internal, bool early, std::optional<Quantity> feed_remaining) {
     if (venue_ref().book().contains(internal)) return;
     if (auto it = internal_to_feed_.find(internal); it != internal_to_feed_.end()) {
-        if (early) removed_early_.insert(it->second);
+        if (early) removed_early_[it->second] = feed_remaining;
         feed_to_internal_.erase(it->second);
         internal_to_feed_.erase(it);
     }
@@ -175,12 +176,33 @@ void Replayer::release(OrderId internal, bool early) {
 // fill, a kill switch or self-trade prevention. Only `expected` left because
 // the feed said so.
 void Replayer::release_gone(const Venue::Result& result, std::optional<OrderId> expected) {
-    for (const Trade& t : result.trades) {
-        const OrderId resting = t.aggressor_order_id == t.buy_order_id ? t.sell_order_id : t.buy_order_id;
-        release(resting, resting != expected);
-    }
-    for (const auto& c : result.self_trade_cancelled) release(c.order_id, true);
+    // Cancels first: an order the feed expected to trade may also have been
+    // cancelled in the same message, and then it left early.
+    for (const auto& c : result.self_trade_cancelled) release(c.order_id, true, c.quantity);
     for (OrderId id : result.kill_cancelled) release(id, true);
+    // Then fills. An order another fill removed had exactly what was filled
+    // from it, and the feed still thinks that rests.
+    std::map<OrderId, Quantity> filled;
+    for (const Trade& t : result.trades) {
+        filled[t.aggressor_order_id == t.buy_order_id ? t.sell_order_id : t.buy_order_id] += t.quantity;
+    }
+    for (const auto& [resting, quantity] : filled) release(resting, resting != expected, quantity);
+}
+
+// A stale event: the feed is still using an order we removed early. Retire
+// the entry once the feed has nothing of it left.
+void Replayer::retire_stale(const Message& message) {
+    auto it = removed_early_.find(message.order_id);
+    if (it == removed_early_.end()) return;
+    if (message.type == EventType::Delete) {
+        removed_early_.erase(it);
+    } else if (it->second) {
+        if (message.size >= *it->second) {
+            removed_early_.erase(it);
+        } else {
+            *it->second -= message.size;
+        }
+    }
 }
 
 bool Replayer::beyond_initial_view(Side side, Price price) const {
@@ -197,9 +219,18 @@ Replayer::Target Replayer::resolve(const Message& message) const {
         return {TargetKind::Anonymous, it->second};
     }
     // An unknown order we hold nothing for. That's expected only if it
-    // could have rested, unseen, beyond what row 1 showed.
-    if (beyond_initial_view(message.side, message.price)) return {TargetKind::Unobservable};
-    return {TargetKind::Contradicted};
+    // could have rested, unseen, beyond what row 1 showed. An execution
+    // also needs nothing better resting on its side: price-time priority
+    // would have filled that first.
+    if (!beyond_initial_view(message.side, message.price)) return {TargetKind::Contradicted};
+    if (message.type == EventType::VisibleExecution) {
+        const OrderBook& book = venue().book();
+        const auto best = message.side == Side::Buy ? book.best_bid() : book.best_ask();
+        if (best && (message.side == Side::Buy ? *best > message.price : *best < message.price)) {
+            return {TargetKind::Contradicted};
+        }
+    }
+    return {TargetKind::Unobservable};
 }
 
 void Replayer::initialise(const Message& first, const BookRow& row, std::size_t levels, std::size_t line) {
@@ -321,8 +352,7 @@ void Replayer::apply(const Message& message, const BookRow& row, std::size_t lin
         case TargetKind::Stale:
             ++(exec ? stats_.executions_stale : stats_.stale);
             problem(line);
-            // The feed has now removed it too: nothing more will refer to it.
-            if (message.type == EventType::Delete) removed_early_.erase(message.order_id);
+            retire_stale(message);
             break;
         }
         break;
