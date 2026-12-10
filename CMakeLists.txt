@@ -13,6 +13,7 @@ option(FULCRUM_ENABLE_SANITIZERS "Build with AddressSanitizer + UndefinedBehavio
 option(FULCRUM_BUILD_TESTS "Build the GoogleTest test suite" ON)
 option(FULCRUM_BUILD_DEMO "Build the demo executable" ON)
 option(FULCRUM_BUILD_BENCH "Build the benchmark harness and its support library" OFF)
+option(FULCRUM_BUILD_BROKER "Build the broker adapter (fetches nlohmann/json; the Alpaca HTTP client also needs libcurl)" ON)
 
 if(MSVC)
     add_compile_options(/W4)
@@ -39,6 +40,33 @@ target_compile_features(fulcrum_core PUBLIC cxx_std_20)
 if(FULCRUM_BUILD_DEMO)
     add_executable(fulcrum_demo apps/demo.cpp)
     target_link_libraries(fulcrum_demo PRIVATE fulcrum_core)
+endif()
+
+if(FULCRUM_BUILD_BROKER)
+    include(FetchContent)
+    FetchContent_Declare(
+        nlohmann_json
+        URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+        URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+    )
+    FetchContent_MakeAvailable(nlohmann_json)
+
+    add_library(fulcrum_broker
+        src/broker/decimal.cpp
+        src/broker/json_exact.cpp
+        src/broker/http_transport.cpp
+        src/broker/alpaca_messages.cpp
+    )
+    target_link_libraries(fulcrum_broker PUBLIC fulcrum_core nlohmann_json::nlohmann_json)
+
+    # The real HTTP transport and the paper-trading CLI need libcurl; without
+    # it everything else is still built and tested.
+    find_package(CURL QUIET)
+    if(CURL_FOUND)
+        message(STATUS "fulcrum: libcurl found, building the Alpaca HTTP client and fulcrum_paper")
+    else()
+        message(STATUS "fulcrum: libcurl not found, skipping the Alpaca HTTP client and fulcrum_paper")
+    endif()
 endif()
 
 if(FULCRUM_BUILD_TESTS)

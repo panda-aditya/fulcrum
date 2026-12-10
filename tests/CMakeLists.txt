@@ -22,6 +22,14 @@ target_link_libraries(fulcrum_tests PRIVATE fulcrum_core GTest::gtest_main)
 # Header-only replay hash shared with the benchmark harness.
 target_include_directories(fulcrum_tests PRIVATE ${PROJECT_SOURCE_DIR}/bench)
 
+if(TARGET fulcrum_broker)
+    target_sources(fulcrum_tests PRIVATE
+        broker_decimal_test.cpp
+        alpaca_messages_test.cpp
+    )
+    target_link_libraries(fulcrum_tests PRIVATE fulcrum_broker)
+endif()
+
 if(FULCRUM_BUILD_BENCH)
     target_sources(fulcrum_tests PRIVATE latency_histogram_test.cpp stopwatch_test.cpp)
     target_link_libraries(fulcrum_tests PRIVATE fulcrum_bench_support)
