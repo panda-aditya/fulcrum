@@ -19,11 +19,14 @@ add_executable(fulcrum_tests
     golden_replay_test.cpp
     lobster_test.cpp
     lobster_replay_test.cpp
+    lobster_gone_test.cpp
 )
 target_link_libraries(fulcrum_tests PRIVATE fulcrum_core GTest::gtest_main)
 target_compile_definitions(fulcrum_tests PRIVATE FULCRUM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 # Header-only replay hash shared with the benchmark harness.
 target_include_directories(fulcrum_tests PRIVATE ${PROJECT_SOURCE_DIR}/bench)
+# Internal replay helpers (src/lobster_gone.hpp).
+target_include_directories(fulcrum_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
 if(TARGET fulcrum_broker)
     target_sources(fulcrum_tests PRIVATE

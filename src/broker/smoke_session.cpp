@@ -3,6 +3,7 @@
 #include "fulcrum/broker/decimal.hpp"
 #include "fulcrum/broker/journal.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <random>
@@ -44,9 +45,11 @@ bool open_new_journal(const std::string& path, std::ofstream& out) {
 }
 
 std::string new_run_id(Timestamp now) {
+    // 64 random bits: std::random_device gives 32 at a time.
     std::random_device random;
-    char suffix[9];
-    std::snprintf(suffix, sizeof suffix, "%08x", static_cast<unsigned>(random()));
+    const std::uint64_t bits = (std::uint64_t{random()} << 32) ^ std::uint64_t{random()};
+    char suffix[17];
+    std::snprintf(suffix, sizeof suffix, "%016llx", static_cast<unsigned long long>(bits));
     return std::to_string(now / 1'000'000'000) + "-" + suffix;
 }
 
