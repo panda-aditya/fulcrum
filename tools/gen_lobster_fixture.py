@@ -14,8 +14,15 @@ The data follows the LOBSTER conventions the replay relies on:
   * submits never cross the book (a marketable order would appear as
     executions instead).
 
-Usage: gen_lobster_fixture.py OUT_DIR [--messages N] [--levels N] [--seed N]
-Writes synthetic_message_<levels>.csv and synthetic_orderbook_<levels>.csv.
+With --windowed it then drops what LOBSTER drops: a submit, cancel,
+delete or visible execution is kept only if its side had fewer than N
+levels just before it, or its price was at or better than the N-th level.
+That rule turns LOBSTER's own 50-level AAPL sample into its 10-level one
+line for line. Rows are not touched, so the replay has to rebuild what the
+dropped messages did from the rows alone.
+
+Usage: gen_lobster_fixture.py OUT_DIR [--messages N] [--levels N] [--seed N] [--windowed]
+Writes synthetic_message_<levels>[_windowed].csv and the matching orderbook file.
 """
 
 import argparse
@@ -85,12 +92,32 @@ def fmt_time(ns):
     return f"{ns // 1_000_000_000}.{ns % 1_000_000_000:09d}"
 
 
+def window(messages, rows, levels):
+    """Keeps what a LOBSTER file of `levels` levels would hold."""
+    kept_messages, kept_rows = [messages[0]], [rows[0]]
+    for i in range(1, len(messages)):
+        fields = messages[i].split(",")
+        kind, price, side = int(fields[1]), int(fields[4]), int(fields[5])
+        if kind in (1, 2, 3, 4):
+            before = [int(x) for x in rows[i - 1].split(",")]
+            column = 0 if side == -1 else 2  # ask or bid price within each level
+            occupied = [before[4 * k + column] for k in range(levels) if before[4 * k + column + 1] > 0]
+            if len(occupied) == levels:
+                worst = occupied[-1]
+                if (side == -1 and price > worst) or (side == 1 and price < worst):
+                    continue
+        kept_messages.append(messages[i])
+        kept_rows.append(rows[i])
+    return kept_messages, kept_rows
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out_dir")
     parser.add_argument("--messages", type=int, default=3000)
     parser.add_argument("--levels", type=int, default=5)
     parser.add_argument("--seed", type=int, default=20121210)
+    parser.add_argument("--windowed", action="store_true")
     args = parser.parse_args()
 
     rng = random.Random(args.seed)
@@ -166,8 +193,11 @@ def main():
         else:
             emit(7, 0, 0, rng.choice((-1, 0, 1)), -1)
 
+    if args.windowed:
+        messages, rows = window(messages, rows, args.levels)
+
     os.makedirs(args.out_dir, exist_ok=True)
-    suffix = f"_{args.levels}.csv"
+    suffix = f"_{args.levels}" + ("_windowed" if args.windowed else "") + ".csv"
     with open(os.path.join(args.out_dir, "synthetic_message" + suffix), "w", newline="\n") as f:
         f.write("\n".join(messages) + "\n")
     with open(os.path.join(args.out_dir, "synthetic_orderbook" + suffix), "w", newline="\n") as f:

@@ -2,7 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <sstream>
+#include <string>
 
 namespace fulcrum::lobster {
 namespace {
@@ -15,8 +17,28 @@ TEST(LobsterTime, ExactNanoseconds) {
     EXPECT_EQ(parse_time("57599.999999999"), 57'599'999'999'999);
 }
 
+// Some LOBSTER files print times with more than nine decimals.
+TEST(LobsterTime, RoundsBeyondNineDecimalsToTheNearestNanosecond) {
+    EXPECT_EQ(parse_time("36754.716797047004"), 36'754'716'797'047);
+    EXPECT_EQ(parse_time("34397.878728270996"), 34'397'878'728'271);
+    EXPECT_EQ(parse_time("35821.088778456004"), 35'821'088'778'456);
+    EXPECT_EQ(parse_time("1.0000000004"), 1'000'000'000);
+    EXPECT_EQ(parse_time("1.0000000005"), 1'000'000'001); // half up
+    EXPECT_EQ(parse_time("0.9999999995"), 1'000'000'000); // carries into the seconds
+    EXPECT_EQ(parse_time("0.999999999999999999"), 1'000'000'000);
+    EXPECT_THROW(parse_time("1.0000000000000000001"), std::invalid_argument); // 19 decimals
+    EXPECT_THROW(parse_time("1.00000000050x"), std::invalid_argument);
+}
+
+TEST(LobsterTime, RoundingCarryAtTheTopOfTheRangeThrows) {
+    constexpr Timestamp kMax = std::numeric_limits<Timestamp>::max();
+    const std::string top = std::to_string(kMax / 1'000'000'000) + "." + std::to_string(kMax % 1'000'000'000);
+    EXPECT_EQ(parse_time(top), kMax);
+    EXPECT_THROW(parse_time(top + "5"), std::invalid_argument);
+}
+
 TEST(LobsterTime, RejectsAnythingButDigitsDotDigits) {
-    for (const char* bad : {"", ".", "1.", ".5", "-1.0", "+1.0", "1e3", "1.0000000001", "1,5", " 1.0", "1.0 ",
+    for (const char* bad : {"", ".", "1.", ".5", "-1.0", "+1.0", "1e3", "1,5", " 1.0", "1.0 ",
                             "99999999999999999999.0"}) {
         EXPECT_THROW(parse_time(bad), std::invalid_argument) << bad;
     }
