@@ -195,6 +195,24 @@ TEST(OrderBookFaultInjection, ModifyOrder_QuantityUpSharedLevel) {
                             [](OrderBook& b) { b.modify_order(1, 100, 11); });
 }
 
+// A partial cancel (same price, smaller quantity) is what Venue::reduce
+// uses. It changes the order in place, so it must not allocate at all:
+// with every allocation failing it still succeeds and keeps priority.
+TEST(OrderBookFaultInjection, ModifyOrder_QuantityDownNeverAllocates) {
+    auto book = make_book();
+    {
+        DisarmOnExit guard;
+        arm(0);
+        book->modify_order(1, 100, 4);
+    }
+    const Snapshot s = snapshot(*book);
+    ASSERT_EQ(s.bids.size(), 3u);
+    EXPECT_EQ(std::get<0>(s.bids[0]), 1u); // still first in line
+    EXPECT_EQ(std::get<4>(s.bids[0]), 4u);
+    EXPECT_EQ(std::get<5>(s.bids[0]), 0u); // same sequence number
+    EXPECT_EQ(book->open_quantity(1, Side::Buy), 9u);
+}
+
 // The successful paths still do the right thing: these modifies give up
 // priority, so the order moves to the back of its new level.
 TEST(OrderBookFaultInjection, ModifyOrder_SucceedsWithLostPriority) {
