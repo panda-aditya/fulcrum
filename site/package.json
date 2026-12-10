@@ -1,0 +1,35 @@
+{
+  "name": "fulcrum-report",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "lint": "eslint",
+    "test": "vitest run",
+    "check-wasm": "node wasm/check.mjs",
+    "check-figures": "node scripts/check-figures.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "predev": "node scripts/copy-fixtures.mjs",
+    "prebuild": "node scripts/copy-fixtures.mjs"
+  },
+  "dependencies": {
+    "next": "^16.5.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "three": "0.160.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^22.20.7",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/three": "0.160.0",
+    "eslint": "^9",
+    "eslint-config-next": "^16.5.0",
+    "playwright": "1.63.0",
+    "tailwindcss": "^4",
+    "typescript": "^5",
+    "vitest": "^5.1.2"
+  }
+}

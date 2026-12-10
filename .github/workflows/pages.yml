@@ -1,0 +1,101 @@
+name: Report site
+
+# Builds the interactive report (site/) and publishes it to GitHub Pages at
+# https://panda-aditya.github.io/fulcrum/.
+#
+# Every pull request builds and checks it; only a push to main (or a manual
+# run on main) deploys. Before anything is published:
+# - the engine is compiled to WebAssembly from the same sources as the
+#   native build, and its replay of the test fixtures has to end on the
+#   hashes the native test suite pins (site/wasm/check.mjs);
+# - every figure on the page is checked against the README
+#   (site/scripts/check-figures.mjs);
+# - a headless browser loads the built site under /fulcrum and drives it
+#   (site/scripts/smoke.mjs).
+#
+# One-time setup: Settings > Pages > Source: "GitHub Actions".
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # a newer push to the same branch makes this build moot
+    concurrency:
+      group: pages-build-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # check-figures checks the release tag the page names
+          fetch-depth: 0
+
+      # a third-party action in the job that builds what gets published: pinned to a commit (v16)
+      - uses: mymindstorm/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984
+        with:
+          version: 7.0.4
+          actions-cache-folder: emsdk-cache
+
+      - name: Build the engine as WebAssembly
+        run: |
+          emcmake cmake -S site/wasm -B build-wasm
+          cmake --build build-wasm --parallel
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install
+        working-directory: site
+        run: npm ci
+
+      - name: Replay hashes, figures, lint, unit tests
+        working-directory: site
+        run: |
+          npm run check-wasm
+          npm run check-figures
+          npm run lint
+          npm test
+
+      - name: Build the static site
+        working-directory: site
+        env:
+          NEXT_PUBLIC_BASE_PATH: /fulcrum
+        run: npm run build
+
+      - name: Browser smoke test
+        working-directory: site
+        run: |
+          npx playwright install --with-deps --only-shell chromium
+          npm run smoke
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/out
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    # deploys queue rather than cancel one another, as in GitHub's own Pages workflows
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
