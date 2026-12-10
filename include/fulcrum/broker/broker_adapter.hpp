@@ -234,8 +234,9 @@ public:
     // of. Refused (false) unless unknown_grace has passed since it was sent
     // and a lookup made now gets a definite "not found"; a lookup that
     // finds it settles it as usual instead. Only lookups go out, so it is
-    // allowed before reconcile() too. If the order turns up later its fills
-    // are unexplained and engage the kill switch.
+    // allowed before reconcile() too. After a release no new order passes
+    // until the fill feed has been read; if the order turns up there its
+    // fills are unexplained and engage the kill switch.
     bool release_unknown(OrderId id, Timestamp now);
     // Marks the first `count` unexplained fills as looked into. False if
     // there are fewer than that.
@@ -269,6 +270,7 @@ private:
     bool ever_started_ = false; // start() can't be used again: reconcile()
     std::size_t mismatched_reports_ = 0; // order reports that didn't match the order
     std::size_t released_unknowns_ = 0;  // Unknown orders the operator released
+    bool lookup_only_ = false;           // inside release_unknown(): send nothing
     std::optional<Timestamp> last_timestamp_;
     std::uint64_t fills_applied_ = 0;
     bool started_ = false;

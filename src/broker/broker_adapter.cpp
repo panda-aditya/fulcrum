@@ -354,15 +354,22 @@ bool BrokerAdapter::release_unknown(OrderId id, Timestamp now) {
     TrackedOrder& order = it->second;
     if (now - order.sent_at < config_.unknown_grace) return false;
     // One more look, now: found means it settles as usual; only a definite
-    // "no such order" lets the operator's release through.
+    // "no such order" lets the operator's release through. This call only
+    // looks: cancels it makes wanted (a mismatched report engages the kill
+    // switch) go out on the next poll.
     const LookupResponse r = call_lookup(order.client_order_id);
     if (r.outcome == Outcome::Ok && r.report) {
+        lookup_only_ = true;
         apply_report(order, *r.report);
+        lookup_only_ = false;
         return false;
     }
     if (r.outcome != Outcome::Rejected) return false;
     order.state = OrderState::Rejected;
     ++released_unknowns_;
+    // If it did reach the broker, its fills may already be in the feed:
+    // read the feed before any new order is let through.
+    fills_behind_ = true;
     return true;
 }
 
@@ -656,7 +663,7 @@ bool BrokerAdapter::refresh_statuses() {
 }
 
 void BrokerAdapter::send_cancels() {
-    if (!started_) return; // after a restore, nothing goes out until reconcile() has verified
+    if (!started_ || lookup_only_) return; // after a restore, nothing goes out until reconcile() has verified
     for (auto& [id, order] : orders_) {
         if (order.state != OrderState::Working || order.broker_terminal || !order.cancel_wanted ||
             order.cancel_sent || order.broker_order_id.empty()) {

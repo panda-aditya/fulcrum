@@ -267,6 +267,17 @@ TEST(AlpacaGateway, SubmitAnswerForADifferentOrderIsAmbiguous) {
     EXPECT_EQ(g.submit(five).outcome, Outcome::Ambiguous);
 }
 
+TEST(AlpacaGateway, SubmitAnswerWithImpossibleFillsIsAmbiguous) {
+    ScriptedTransport t;
+    AlpacaGateway g(config(), t);
+    t.script = {HttpResponse{200, order_json("fulcrum-1", "filled", "0")},
+                HttpResponse{200, order_json("fulcrum-1", "partially_filled", "11")},
+                HttpResponse{200, order_json("fulcrum-1", "filled", "10")}};
+    EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Ambiguous);
+    EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Ambiguous);
+    EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Ok);
+}
+
 TEST(AlpacaGateway, A408SubmitIsAmbiguous) {
     ScriptedTransport t;
     AlpacaGateway g(config(), t);

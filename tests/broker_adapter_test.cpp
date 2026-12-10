@@ -716,5 +716,36 @@ TEST_F(BrokerAdapterTest, FilledReportWithoutTheFillsSettlesNothing) {
     EXPECT_TRUE(adapter->state().kill_switch);
 }
 
+TEST_F(BrokerAdapterTest, AfterAReleaseTheFeedIsReadBeforeTheNextOrder) {
+    broker.submit_modes = {FakeBroker::SubmitMode::LoseRequest};
+    ASSERT_EQ(buy(1, 100).status, Status::Ambiguous);
+    poll();
+    t += 1'000;
+    // It reached the broker after all and filled; the lookup still misses.
+    broker.foreign_fill("SPY", Side::Buy, 100, k100);
+    ASSERT_TRUE(adapter->release_unknown(1, tick()));
+    EXPECT_NE(buy(2, 100).status, Status::Sent);
+    EXPECT_EQ(count_prefix(broker.log, "submit fulcrum-2"), 0u);
+    EXPECT_EQ(adapter->positions().position(1), 100);
+    EXPECT_TRUE(adapter->state().kill_switch);
+}
+
+TEST_F(BrokerAdapterTest, ReleaseThatFindsAMismatchSendsNothing) {
+    ASSERT_EQ(buy(1, 5).status, Status::Sent); // a live order the kill switch would cancel
+    broker.submit_modes = {FakeBroker::SubmitMode::AcceptButLoseAnswer};
+    ASSERT_EQ(buy(2, 1).status, Status::Ambiguous);
+    broker.lookup_down = true;
+    t += 1'000;
+    poll();
+    broker.lookup_down = false;
+    broker.orders["fulcrum-2"].report.filled_quantity = 3; // more than the order was for
+    const std::size_t cancels = count_prefix(broker.log, "cancel");
+    EXPECT_FALSE(adapter->release_unknown(2, tick()));
+    EXPECT_TRUE(adapter->state().kill_switch);
+    EXPECT_EQ(count_prefix(broker.log, "cancel"), cancels); // not from inside the release
+    poll();
+    EXPECT_GT(count_prefix(broker.log, "cancel"), cancels); // the next poll sends them
+}
+
 } // namespace
 } // namespace fulcrum::broker

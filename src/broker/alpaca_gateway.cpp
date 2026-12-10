@@ -72,7 +72,9 @@ SubmitResponse AlpacaGateway::submit(const OrderIntent& intent) {
         try {
             const OrderReport order = alpaca::parse_order(parse_json_exact(response->body));
             if (order.client_order_id == intent.client_order_id && !order.broker_order_id.empty() &&
-                order.symbol == intent.symbol && order.side == intent.side && order.quantity == intent.quantity) {
+                order.symbol == intent.symbol && order.side == intent.side && order.quantity == intent.quantity &&
+                order.filled_quantity <= order.quantity &&
+                (order.status != BrokerOrderStatus::Filled || order.filled_quantity == order.quantity)) {
                 return SubmitResponse{Outcome::Ok, order.broker_order_id, ""};
             }
         } catch (const std::exception&) {
