@@ -9,22 +9,23 @@ It is built to be measured rather than claimed. Every message carries a simulate
 
 ## Status
 
-Phases 1, 2, 3 and 5 are complete: the order book, the matching engine, pre-trade risk with positions and kill switches, and a latency benchmark with one measured optimization (see [Performance](#performance)). Phase 4, market data replay, is next. See the [roadmap](#roadmap).
+Phases 1 to 5 are complete: the order book, the matching engine, pre-trade risk with positions and kill switches, replay of recorded Nasdaq order-level data (see [Market data replay](#market-data-replay)), and a latency benchmark with one measured optimization (see [Performance](#performance)). Phase 6, a broker adapter, is next. See the [roadmap](#roadmap).
 
 ## What's here
 
 | Component | What it does |
 |---|---|
 | `OrderBook` | Price-time priority book: add, cancel, modify, partial fill, depth queries, per-account open quantity in O(1) |
-| `MatchingEngine` | Limit and market orders; GTC, IOC and FOK; replace; self-trade prevention (cancel resting or cancel aggressor) |
+| `MatchingEngine` | Limit and market orders; GTC, IOC and FOK; replace; partial cancel that keeps queue priority; self-trade prevention (cancel resting or cancel aggressor) |
 | `PositionKeeper` | Per-account position, average cost, realized and unrealized P&L in integer ticks, with overflow-checked arithmetic |
 | `RiskEngine` | Pre-trade checks with typed reject reasons: order size, notional, worst-case position, price band, rate limit, kill switch |
 | `Venue` | Runs risk, matching and positions together: submit, cancel and replace with simulated timestamps; market-order protection; manual and loss-triggered kill switches |
 | `OrderGenerator` | Seeded, deterministic Poisson order flow across many accounts, for stress tests and benchmarks |
+| `lobster::Replayer` | Replays LOBSTER (Nasdaq order-level) data through the venue and checks the book against LOBSTER's own snapshots after every message |
 
 Also:
 
-* **174 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
+* **224 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
 * **CI on every push.** A plain build and an AddressSanitizer + UndefinedBehaviorSanitizer build run as a matrix, and both must pass.
 
 ## What the venue looks like
@@ -96,7 +97,7 @@ flowchart LR
     engine --> accepted
     range -- no --> refused
     risk -- "first failing check" --> refused
-    client -- "cancel: no risk check, no rate limit" --> own
+    client -- "cancel / reduce: no risk check, no rate limit" --> own
     own -- yes --> book
     own -- no --> refused
 ```
@@ -202,6 +203,31 @@ In `venue`, an order that trades takes 683 ns at P50 and 1.6 µs at P99. One tha
 
 The full tables, the build and machine details, the paired before/after runs, and how to reproduce them are in [`bench/results/`](bench/results/README.md). Linux/GCC numbers aren't there yet.
 
+## Market data replay
+
+`fulcrum_replay` reads a [LOBSTER](https://lobsterdata.com) message file (every order submission, cancel and execution on Nasdaq for one stock and day) and pushes it through the venue. After every message it compares the venue's top N price levels with LOBSTER's orderbook file, which holds the real book at that moment.
+
+* **Executions are matched, not copied.** Each visible execution becomes an immediate-or-cancel order from a separate account at the execution price and size, so the matching engine decides which resting order fills. It counts as agreeing only when that is the order LOBSTER names, at its price and size.
+* **Partial cancels keep their place in the queue,** as they do on Nasdaq, through `Venue::reduce`. With `replace` instead, which sends the order to the back, row agreement on the generated fixture falls from 100% to 16%.
+* **Orders from before the file are anonymous.** LOBSTER files start mid-session, so the first orderbook row becomes one anonymous order per level. Fills against those are reported as unverifiable, never as agreeing, because their real identity isn't in the data.
+* **Divergence is reported, not hidden.** The output gives the first row that disagrees and the first wrong fill, and counts everything it skipped: events for orders deeper than the file shows, events for orders a wrong fill already removed, submits that would cross, and venue rejects.
+* **Integers end to end.** Times are parsed from the text into nanoseconds and prices stay in LOBSTER's units (dollars × 10,000), so nothing passes through a float. The replay hash uses an explicit little-endian encoding, and one pinned value must hold on MSVC and on GCC in CI.
+
+On the two fixtures in `tests/data/lobster/`:
+
+| Fixture | Messages | Rows agreeing | Executions agreeing | Unverifiable |
+|---|---|---|---|---|
+| hand-written, every message type, each row worked out by hand | 21 | 20 / 20 | 4 / 4 | 3 |
+| generated by `tools/gen_lobster_fixture.py` from its own Python book | 3,000 | 2,999 / 2,999 | 639 / 639 | 30 |
+
+There are no numbers from real data here yet. LOBSTER's free sample files are only available after accepting their terms on [lobsterdata.com](https://lobsterdata.com), so they aren't in the repository. To run one, download a sample (for example AAPL, 2012-06-21, 10 levels), unzip it, then:
+
+```bash
+./build/fulcrum_replay AAPL_2012-06-21_34200000_57600000_message_10.csv                        AAPL_2012-06-21_34200000_57600000_orderbook_10.csv
+```
+
+Expect some disagreement on real data. Orders that rested before the file began and deeper than its levels show up later with no history, and hidden or reserve orders can change which order is first in line.
+
 ## Run the demo
 
 ```bash
@@ -224,10 +250,16 @@ fulcrum/
 │   ├── position_keeper.hpp
 │   ├── risk_engine.hpp
 │   ├── venue.hpp
-│   └── order_generator.hpp
+│   ├── order_generator.hpp
+│   ├── lobster.hpp           # LOBSTER message and orderbook readers
+│   └── lobster_replay.hpp    # replay through the venue, scored against the real book
 ├── src/                      # implementation
-├── apps/demo.cpp             # runnable walkthrough
+├── apps/
+│   ├── demo.cpp              # runnable walkthrough
+│   └── replay.cpp            # fulcrum_replay: LOBSTER replay with agreement report
 ├── tests/                    # GoogleTest suite, including stress, determinism and golden replay hashes
+│   └── data/lobster/         # hand-written and generated LOBSTER fixtures
+├── tools/gen_lobster_fixture.py  # fixture generator with its own independent book
 ├── bench/                    # fulcrum_bench: workloads, latency histogram, TSC stopwatch
 │   └── results/              # published baseline and after runs
 ├── .github/workflows/ci.yml  # plain + sanitizer builds
@@ -246,7 +278,7 @@ fulcrum/
 * [x] **Phase 1, order book core**: price-time priority book, add/cancel/modify/partial fill, depth queries, synthetic order generator, CI with sanitizers
 * [x] **Phase 2, matching engine**: limit/market, GTC/IOC/FOK, trade generation, replace, deterministic replay of identical input
 * [x] **Phase 3, risk and positions**: accounts, self-trade prevention, average-cost P&L, pre-trade risk with typed rejects, venue API, kill switches, multi-account stress and determinism tests
-* [ ] **Phase 4, market data replay**: recorded L2 data replayed deterministically against the venue
+* [x] **Phase 4, market data replay**: Nasdaq order-level data in LOBSTER format replayed through the venue, with matching checked against the recorded fills and the book against LOBSTER's own snapshots after every message
 * [x] **Phase 5, benchmarking**: per-call latency histograms and throughput for five workloads, golden replay hashes, and one measured optimization (fill-or-kill check, 118× on its workload)
 * [ ] **Phase 6, broker adapter**: the same risk engine and position keeper in front of a broker's paper-trading API
 
