@@ -519,6 +519,59 @@ TEST(LobsterWindow, UnknownOrderWhereAnOrderWasOutOfViewComesOffTheBack) {
     EXPECT_EQ(s.rows_agreed, s.rows_scored);
 }
 
+TEST(LobsterWindow, UnknownOrderWhereNothingWasOutOfViewIsContradicted) {
+    // One level. 100 is resynced (+5 unknown), then everything that was
+    // out of view there goes. Order 30 arrives in view; a cancel from
+    // unknown order 99 can't be explained, and nothing is taken for it.
+    const std::string messages =
+        "1.0,1,10,10,100,1\n"
+        "1.1,1,20,10,101,1\n"
+        "1.2,3,20,10,101,1\n"
+        "1.3,3,10,10,100,1\n"
+        "1.4,3,77,5,100,1\n"
+        "1.5,1,30,10,100,1\n"
+        "1.6,3,99,4,100,1\n"
+        "1.7,3,30,10,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,101,10\n"
+        "9999999999,0,100,15\n"
+        "9999999999,0,100,5\n"
+        "9999999999,0,-9999999999,0\n"
+        "9999999999,0,100,10\n"
+        "9999999999,0,100,6\n"
+        "9999999999,0,-9999999999,0\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.contradicted, 1u);
+    EXPECT_EQ(s.resync_swapped, 0u);
+    EXPECT_FALSE(fully_agreed(s));
+}
+
+TEST(LobsterWindow, FillsAGuessDecidedAreNotFullAgreement) {
+    // One level. Orders 1 and 2 rest at 100 and leave view while 101 is
+    // best; nothing is left out. The fill naming order 2 takes order 1,
+    // which might have gone unseen: not judged, and so not full agreement.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,1,2,10,100,1\n"
+        "1.2,1,3,10,101,1\n"
+        "1.3,3,3,10,101,1\n"
+        "1.4,4,2,10,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,100,20\n"
+        "9999999999,0,101,10\n"
+        "9999999999,0,100,20\n"
+        "9999999999,0,100,10\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.executions_after_resync, 1u);
+    EXPECT_EQ(s.rows_agreed, s.rows_scored);
+    EXPECT_FALSE(fully_agreed(s));
+    ReplayConfig complete;
+    complete.complete = true;
+    EXPECT_EQ(replay_strings(messages, book, complete).stats.executions_wrong, 1u);
+}
+
 TEST(LobsterWindow, OrderCancelledOutOfViewIsTrimmedFromTheBack) {
     // Two levels. B then C rest at 99; an order at 101 pushes 99 out of
     // view, C is cancelled unseen, 99 comes back holding 10.

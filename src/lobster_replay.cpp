@@ -65,6 +65,7 @@ void add_volume(Quantity& total, Quantity size, std::size_t line) {
 
 bool fully_agreed(const ReplayStats& s) {
     return s.rows_agreed == s.rows_scored && s.executions_in_first_message == 0 && s.executions_wrong == 0 &&
+           s.executions_after_resync == 0 &&
            s.executions_unobservable == 0 &&
            s.executions_contradicted == 0 && s.executions_stale == 0 && s.executions_rejected == 0 &&
            s.outside_known_depth == 0 && s.contradicted == 0 && s.stale == 0 && s.inconsistent == 0 &&
@@ -186,22 +187,26 @@ void Replayer::release(OrderId internal, bool early, std::optional<Quantity> fee
 // After any venue result: forget every order that left the book, through a
 // fill, a kill switch or self-trade prevention. Only `expected` left because
 // the feed said so.
-void Replayer::release_gone(const Venue::Result& result, std::optional<OrderId> expected,
-                            const std::map<OrderId, Quantity>* named) {
+void Replayer::release_gone(const Venue::Result& result, std::optional<OrderId> expected, const Sweep* sweep) {
     // Cancels first: an order the feed expected to trade may also have been
     // cancelled in the same message, and then it left early.
     for (const auto& c : result.self_trade_cancelled) release(c.order_id, true, c.quantity);
     for (OrderId id : result.kill_cancelled) release(id, true);
     // Then fills. An order another fill removed had exactly what was filled
-    // from it, and the feed still thinks that rests, unless an earlier
-    // message of the same sweep named it.
+    // from it, and the feed still thinks that rests, unless the messages of
+    // the same sweep named at least what the sweep filled from it.
     std::map<OrderId, Quantity> filled;
     for (const Trade& t : result.trades) {
         filled[t.aggressor_order_id == t.buy_order_id ? t.sell_order_id : t.buy_order_id] += t.quantity;
     }
     for (const auto& [resting, quantity] : filled) {
-        const bool was_named = named != nullptr && named->count(resting) != 0;
-        release(resting, resting != expected && !was_named, quantity);
+        bool named_all = false;
+        if (sweep != nullptr) {
+            const auto n = sweep->named.find(resting);
+            const auto f = sweep->filled.find(resting);
+            named_all = n != sweep->named.end() && f != sweep->filled.end() && f->second <= n->second;
+        }
+        release(resting, resting != expected && !named_all, quantity);
     }
 }
 
@@ -264,11 +269,10 @@ void Replayer::mark_exposed(Side side, std::optional<Price> before, std::optiona
     }
 }
 
-// Whether orders at a price can have lost size, or been joined, through
-// messages the file left out: a resync changed it, or something resting
-// there was out of view.
+// Whether orders resting at a price can have lost size, or been joined,
+// through messages the file left out: something resting there now was
+// out of view.
 bool Replayer::been_out_of_view(Side side, Price price) const {
-    if (resynced_prices_.count({side, price}) != 0) return true;
     for (OrderId id : venue().book().orders_at(side, price)) {
         if (exposed_anonymous_.count(id) != 0) return true;
         if (auto feed = internal_to_feed_.find(id); feed != internal_to_feed_.end() && exposed_.count(feed->second) != 0) {
@@ -290,7 +294,6 @@ void Replayer::resync(const BookRow& row, Timestamp time, std::size_t line, bool
     Quantity& trimmed = whole_view ? stats_.repair_trimmed : stats_.resync_trimmed;
     std::uint64_t& levels = whole_view ? stats_.levels_repaired : stats_.levels_resynced;
     levels += changes.size();
-    for (const DepthChange& c : changes) resynced_prices_.insert({c.side, c.price});
     if (!changes.empty() && !whole_view) resynced_ = true;
     // Trims first, so that nothing added can cross what is about to go.
     for (const DepthChange& c : changes) {
@@ -776,6 +779,10 @@ void Replayer::cancel_part(const Message& message, const Target& target, bool is
     if (fits && excess > 0) {
         const Quantity left = take_from_back(message.side, message.price, excess, message.time, line);
         add_volume(stats_.resync_swapped, excess - left, line);
+        if (left > 0) {
+            ++stats_.inconsistent; // nothing left behind it to take the rest from
+            problem(line);
+        }
     }
     // After a delete the feed is done with the order; after a partial
     // cancel it still holds what the trim took, less the excess.
@@ -845,7 +852,7 @@ void Replayer::execute(const Message& message, const Target& target, std::size_t
         }
         tally_sweep();
     }
-    release_gone(result, target.internal, &sweep_->named);
+    release_gone(result, target.internal, &*sweep_);
 }
 
 // Recounts the open sweep's executions: a fill agrees when, over the whole

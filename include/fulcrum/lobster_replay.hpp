@@ -209,9 +209,6 @@ private:
         Quantity quantity = 0;
     };
     std::unordered_map<OrderId, Trimmed> trimmed_;
-    // Every price a resync or repair has changed: where an unknown order
-    // can have been placed, and netted against lost cancels, out of view.
-    std::set<std::pair<Side, Price>> resynced_prices_;
     // Feed ids of known orders that rested while their price was out of
     // view, so the file can have left out cancels of part of them. Lookups
     // only.
@@ -280,8 +277,7 @@ private:
     void problem(std::size_t line);
     void check_time(Timestamp time, std::size_t line);
     void record(const Venue::Result& result, std::size_t line);
-    void release_gone(const Venue::Result& result, std::optional<OrderId> expected,
-                      const std::map<OrderId, Quantity>* named = nullptr);
+    void release_gone(const Venue::Result& result, std::optional<OrderId> expected, const Sweep* sweep = nullptr);
     void release(OrderId internal, bool early, std::optional<Quantity> feed_remaining = std::nullopt);
     void retire_stale(const Message& message);
 
