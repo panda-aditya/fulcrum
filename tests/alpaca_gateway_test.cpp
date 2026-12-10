@@ -93,7 +93,8 @@ TEST(AlpacaGateway, SubmitAnswersAreMappedConservatively) {
         HttpResponse{200, "not json"},               // accepted, unreadable
         HttpResponse{200, order_json("someone-else")}, // not our order
     };
-    EXPECT_EQ(g.submit(intent(1'000'000)), (SubmitResponse{Outcome::Rejected, "", "client_order_id must be unique"}));
+    // A duplicate client_order_id: an order with this id exists.
+    EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Ambiguous);
     EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Rejected);
     EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Ambiguous);
     EXPECT_EQ(g.submit(intent(1'000'000)).outcome, Outcome::Ambiguous);
@@ -245,6 +246,25 @@ TEST(AlpacaGateway, ErrorTextNeverCarriesTheKeys) {
     EXPECT_EQ(c.message.find("TESTSECRET"), std::string::npos);
     EXPECT_NE(c.message.find("[redacted]"), std::string::npos);
     EXPECT_LE(g.cancel("oid-1").message.size(), 203u);
+}
+
+TEST(AlpacaGateway, ASecretAcrossTheCutIsStillRedacted) {
+    ScriptedTransport t;
+    AlpacaGateway g(config(), t);
+    t.script = {HttpResponse{403, std::string(195, 'x') + "TESTSECRET"}};
+    const SubmitResponse r = g.submit(intent(1'000'000));
+    EXPECT_EQ(r.message.find("TESTS"), std::string::npos) << r.message;
+    EXPECT_EQ(r.message.find("TEST"), std::string::npos) << r.message;
+}
+
+TEST(AlpacaGateway, SubmitAnswerForADifferentOrderIsAmbiguous) {
+    ScriptedTransport t;
+    AlpacaGateway g(config(), t);
+    // Same client id, but 10 shares where the intent is for 5.
+    t.script = {HttpResponse{200, order_json("fulcrum-1")}};
+    OrderIntent five = intent(1'000'000);
+    five.quantity = 5;
+    EXPECT_EQ(g.submit(five).outcome, Outcome::Ambiguous);
 }
 
 TEST(AlpacaGateway, A408SubmitIsAmbiguous) {

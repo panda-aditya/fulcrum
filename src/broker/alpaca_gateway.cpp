@@ -13,13 +13,6 @@ bool ok_status(long status) { return status == 200 || status == 201 || status ==
 // 408: the request timed out on the way and may still be processed.
 bool definite_refusal(long status) { return status >= 400 && status < 500 && status != 408; }
 
-void replace_all(std::string& text, const std::string& needle, const char* with) {
-    if (needle.empty()) return;
-    for (std::size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at)) {
-        text.replace(at, needle.size(), with);
-    }
-}
-
 } // namespace
 
 std::string url_encode(const std::string& text) {
@@ -55,10 +48,7 @@ HttpRequest AlpacaGateway::request(const char* method, std::string url, std::str
 }
 
 std::string AlpacaGateway::safe_message(const std::string& body) const {
-    std::string message = alpaca::error_message(body);
-    replace_all(message, config_.secret_key, "[redacted]");
-    replace_all(message, config_.key_id, "[redacted]");
-    return message;
+    return alpaca::error_message(body, {config_.secret_key, config_.key_id});
 }
 
 std::optional<HttpResponse> AlpacaGateway::send(const HttpRequest& request) {
@@ -81,7 +71,8 @@ SubmitResponse AlpacaGateway::submit(const OrderIntent& intent) {
     if (ok_status(response->status)) {
         try {
             const OrderReport order = alpaca::parse_order(parse_json_exact(response->body));
-            if (order.client_order_id == intent.client_order_id && !order.broker_order_id.empty()) {
+            if (order.client_order_id == intent.client_order_id && !order.broker_order_id.empty() &&
+                order.symbol == intent.symbol && order.side == intent.side && order.quantity == intent.quantity) {
                 return SubmitResponse{Outcome::Ok, order.broker_order_id, ""};
             }
         } catch (const std::exception&) {
@@ -89,7 +80,10 @@ SubmitResponse AlpacaGateway::submit(const OrderIntent& intent) {
         return SubmitResponse{Outcome::Ambiguous, "", ""}; // accepted, but we can't read what
     }
     if (definite_refusal(response->status)) {
-        return SubmitResponse{Outcome::Rejected, "", safe_message(response->body)};
+        std::string message = safe_message(response->body);
+        // A duplicate client_order_id means an order with this id exists.
+        if (message.find("client_order_id") != std::string::npos) return SubmitResponse{Outcome::Ambiguous, "", ""};
+        return SubmitResponse{Outcome::Rejected, "", std::move(message)};
     }
     return SubmitResponse{Outcome::Ambiguous, "", ""};
 }

@@ -135,16 +135,24 @@ std::vector<Fill> parse_fills(const json& activities) {
         // fractional share, an out-of-range price). The fill is still
         // returned, with the reason, so the adapter decides: skip it for
         // another symbol, halt on it for its own.
+        // The reason is a fixed code naming the field, never the field's
+        // text: it is journalled, and broker text can carry anything.
+        const char* field = "order_id";
         try {
             f.broker_order_id = text_field(a, "order_id");
+            field = "side";
             f.side = parse_side(text_field(a, "side"));
+            field = "price";
             f.price = decimal::parse_price(text_field(a, "price"));
+            field = "qty";
             f.quantity = decimal::parse_quantity(text_field(a, "qty"));
-            if (f.quantity == 0) throw std::invalid_argument("fill of zero shares");
-        } catch (const std::exception& e) {
+            if (f.quantity == 0) throw std::invalid_argument("zero");
+        } catch (const std::exception&) {
+            f.broker_order_id.clear();
+            f.side = Side::Buy;
             f.price = 0;
             f.quantity = 0;
-            f.problem = e.what();
+            f.problem = std::string("unreadable ") + field;
         }
         fills.push_back(std::move(f));
     }
@@ -170,7 +178,7 @@ Quote parse_latest_quote(const json& response) {
     return quote;
 }
 
-std::string error_message(std::string_view body) {
+std::string error_message(std::string_view body, const std::vector<std::string>& secrets) {
     std::string message(body);
     try {
         const json j = parse_json_exact(body);
@@ -178,6 +186,13 @@ std::string error_message(std::string_view body) {
             message = j.at("message").get<std::string>();
         }
     } catch (const std::invalid_argument&) {
+    }
+    // Secrets out first, on the whole text, so none can straddle the cut.
+    for (const std::string& secret : secrets) {
+        if (secret.empty()) continue;
+        for (std::size_t at = message.find(secret); at != std::string::npos; at = message.find(secret, at)) {
+            message.replace(at, secret.size(), "[redacted]");
+        }
     }
     // Only printable ASCII, and not much of it: this text is journalled and
     // printed.

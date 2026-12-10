@@ -79,6 +79,10 @@ TEST(AlpacaMessages, RejectsBadFills) {
     EXPECT_FALSE(fractional.at(0).problem.empty());
     EXPECT_THROW(parse_fills(parse_json_exact(R"([{"order_id":"o","symbol":"S","side":"buy","price":"1","qty":"1"}])")),
                  std::invalid_argument); // no id
+    // The reason never carries the field's text.
+    const auto echoed = parse_fills(parse_json_exact(
+        R"([{"id":"x","order_id":"o","symbol":"AAPL","side":"APCA-SECRET-123","price":"1","qty":"1"}])"));
+    EXPECT_EQ(echoed.at(0).problem, "unreadable side");
     EXPECT_THROW(parse_fills(parse_json_exact(R"([{"id":"x","activity_type":"DIV","order_id":"o","symbol":"S","side":"buy","price":"1","qty":"1"}])")),
                  std::invalid_argument);
     // A JSON number where Alpaca sends text still parses exactly.
