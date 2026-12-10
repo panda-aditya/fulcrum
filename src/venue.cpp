@@ -139,6 +139,34 @@ Venue::Result Venue::cancel(OrderId id, AccountId account, Timestamp now) {
     return result;
 }
 
+Venue::Result Venue::reduce(OrderId id, AccountId account, Quantity new_quantity, Timestamp now) {
+    if (new_quantity == 0) {
+        throw std::invalid_argument("Venue::reduce: quantity must be positive");
+    }
+    const bool owned = engine_.book().contains(id) && engine_.book().get_order(id).account == account;
+    // Malformed input throws before the clock moves, so nothing changes.
+    if (owned && new_quantity >= engine_.book().get_order(id).quantity) {
+        throw std::invalid_argument("Venue::reduce: quantity must be below the remaining quantity");
+    }
+    advance_clock(now);
+    Result result;
+    if (halted_) {
+        result.status = Status::Halted;
+        return result;
+    }
+    if (!engine_.book().contains(id)) {
+        result.status = Status::UnknownOrder;
+        return result;
+    }
+    if (!owned) {
+        result.status = Status::NotOwner;
+        return result;
+    }
+    engine_.reduce_order(id, new_quantity);
+    result.resting_quantity = new_quantity;
+    return result;
+}
+
 Venue::Result Venue::replace(OrderId id, AccountId account, Price new_price, Quantity new_quantity,
                              Timestamp now) {
     if (new_quantity == 0) {
