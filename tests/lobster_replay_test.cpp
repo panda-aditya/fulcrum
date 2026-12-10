@@ -69,6 +69,30 @@ TEST(LobsterReplay, Handwritten_SameHashEveryRun) {
     EXPECT_EQ(replay_handwritten().hash, replay_handwritten().hash);
 }
 
+// 3000 messages from tools/gen_lobster_fixture.py, whose orderbook file
+// comes from the generator's own Python book, not from this code.
+TEST(LobsterReplay, Synthetic_AgreesWithAnIndependentBook) {
+    const ReplayReport r =
+        replay_strings(read_file("synthetic_message_5.csv"), read_file("synthetic_orderbook_5.csv"));
+    const ReplayStats& s = r.stats;
+    EXPECT_EQ(s.messages, 3000u);
+    EXPECT_EQ(s.rows_scored, 2999u);
+    EXPECT_EQ(s.rows_agreed, 2999u);
+    EXPECT_EQ(s.executions_agreed, 639u);
+    EXPECT_EQ(s.executions_unverifiable, 30u);
+    EXPECT_EQ(s.executions_wrong, 0u);
+    EXPECT_EQ(s.outside_known_depth, 0u);
+    EXPECT_EQ(s.stale_after_wrong_fill, 0u);
+    EXPECT_EQ(s.inconsistent, 0u);
+    EXPECT_EQ(s.crossing_submits_skipped, 0u);
+    EXPECT_EQ(s.venue_rejects, 0u);
+
+    // The hash uses an explicit byte encoding and no unordered iteration,
+    // so this one value must hold on every compiler and platform; CI
+    // checks it on Linux GCC, local runs on Windows MSVC.
+    EXPECT_EQ(r.hash, 0x87a8c870c071e2a3ULL);
+}
+
 TEST(LobsterReplay, CorruptedRow_IsTheFirstDivergence) {
     std::string book = read_file("handwritten_orderbook_2.csv");
     const std::string row10 = "1000100,250,999850,25,";
@@ -148,6 +172,21 @@ TEST(LobsterReplay, UnknownOrderOutsideKnownDepthIsCountedAndSkipped) {
         "9999999999,0,100,10\n";
     const ReplayStats s = replay_strings(messages, book).stats;
     EXPECT_EQ(s.outside_known_depth, 1u);
+    EXPECT_EQ(s.rows_agreed, 1u);
+}
+
+TEST(LobsterReplay, FirstSubmitDeeperThanTheFileShowsStillRests) {
+    // One-level file with a bid at 100 already resting; message 1 bids 98,
+    // below the view. It must still rest, so its later delete applies.
+    const std::string messages =
+        "1.0,1,1,10,98,1\n"
+        "1.1,3,1,10,98,1\n";
+    const std::string book =
+        "9999999999,0,100,5\n"
+        "9999999999,0,100,5\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.inconsistent, 0u);
+    EXPECT_EQ(s.outside_known_depth, 0u);
     EXPECT_EQ(s.rows_agreed, 1u);
 }
 

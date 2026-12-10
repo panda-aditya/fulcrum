@@ -30,5 +30,12 @@ if(FULCRUM_BUILD_BENCH)
     target_link_libraries(fulcrum_tests PRIVATE fulcrum_bench_support)
 endif()
 
+# The replay CLI on the generated fixture must agree on every row.
+if(TARGET fulcrum_replay)
+    add_test(NAME replay_cli_synthetic
+             COMMAND fulcrum_replay ${CMAKE_CURRENT_SOURCE_DIR}/data/lobster/synthetic_message_5.csv
+                     ${CMAKE_CURRENT_SOURCE_DIR}/data/lobster/synthetic_orderbook_5.csv --expect-full-agreement)
+endif()
+
 include(GoogleTest)
 gtest_discover_tests(fulcrum_tests)

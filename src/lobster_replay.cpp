@@ -174,12 +174,19 @@ void Replayer::initialise(const Message& first, const BookRow& row, std::size_t 
     bool rest_first = false;
     if (first.type == EventType::Submit) {
         auto it = anonymous.find({first.side, first.price});
-        if (it == anonymous.end() || it->second < first.size) {
-            ++stats_.inconsistent;
-        } else {
+        // A full side whose worst level is better than the order's price:
+        // the order rests deeper than the file shows.
+        const std::vector<Level>& side = first.side == Side::Buy ? row.bids : row.asks;
+        const bool beyond_view = side.size() == levels && (first.side == Side::Buy ? first.price < side.back().price
+                                                                                   : first.price > side.back().price);
+        if (it != anonymous.end() && it->second >= first.size) {
             rest_first = true;
             it->second -= first.size;
             if (it->second == 0) anonymous.erase(it);
+        } else if (it == anonymous.end() && beyond_view) {
+            rest_first = true;
+        } else {
+            ++stats_.inconsistent;
         }
     }
 
