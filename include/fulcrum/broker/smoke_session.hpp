@@ -3,6 +3,7 @@
 #include "fulcrum/broker/alpaca_gateway.hpp"
 #include "fulcrum/broker/broker_adapter.hpp"
 
+#include <fstream>
 #include <functional>
 #include <ostream>
 #include <string>
@@ -13,6 +14,9 @@ namespace fulcrum::broker {
 struct SmokeOptions {
     std::string symbol = "SPY";
     Quantity quantity = 1; // 1..1000
+    // Alpaca refuses a client_order_id it has seen before, so each session
+    // needs its own prefix (the CLI uses the start time).
+    std::string client_id_prefix = "fulcrum-";
     // The buy is placed this many basis points below the bid, so it rests
     // instead of trading. Must leave the price inside the risk band (10%
     // of the reference price).
@@ -40,11 +44,17 @@ struct SmokeReport {
 // read the latest quote and give it to the adapter as the reference price,
 // place a buy limit well below the bid, replace it one tick lower, cancel
 // it, and finally rebuild a second adapter from the journal and check the
-// two states are equal.
+// two states are equal. It succeeds only if every step happened as
+// scripted: a rejected or filled order is reported as a failure.
 //
 // It places orders on whatever account `gateway` points at, so the CLI only
 // runs it against the paper endpoint.
 SmokeReport run_smoke_session(AlpacaGateway& gateway, const SmokeOptions& options);
+
+// Opens `path` for a new journal. Refuses (false, `out` untouched) if the
+// file already exists: after a failed run it is the record needed to
+// recover, so it is never overwritten.
+bool open_new_journal(const std::string& path, std::ofstream& out);
 
 // The largest legal Alpaca limit price at or below `price` ($0.01 steps at
 // or above $1, $0.0001 below).

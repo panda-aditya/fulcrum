@@ -3,6 +3,7 @@
 #include "fulcrum/broker/decimal.hpp"
 #include "fulcrum/broker/journal.hpp"
 
+#include <filesystem>
 #include <limits>
 
 namespace fulcrum::broker {
@@ -25,6 +26,13 @@ const char* state_name(BrokerAdapter::OrderState s) {
 }
 
 } // namespace
+
+bool open_new_journal(const std::string& path, std::ofstream& out) {
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) || ec) return false;
+    out.open(path, std::ios::out);
+    return static_cast<bool>(out);
+}
 
 Price legal_price_at_or_below(Price price) {
     if (price >= kDollar) return price - price % kCent;
@@ -52,6 +60,7 @@ SmokeReport run_smoke_session(AlpacaGateway& gateway, const SmokeOptions& option
 
     AdapterConfig config;
     config.symbol = options.symbol;
+    config.client_id_prefix = options.client_id_prefix;
     config.max_abs_price = quote->ask * 10;
     const Price mid = quote->bid + (quote->ask - quote->bid) / 2;
     config.limits.max_order_quantity = options.quantity;
@@ -102,24 +111,34 @@ SmokeReport run_smoke_session(AlpacaGateway& gateway, const SmokeOptions& option
 
     const auto replaced = adapter.replace(1, 2, lower, options.quantity, next());
     if (replaced.status != Status::Queued) return fail("replace was refused");
-    if (!wait_for(2, [](const auto& o) {
-            return o.state != BrokerAdapter::OrderState::AwaitingOriginal &&
-                   o.state != BrokerAdapter::OrderState::Unknown;
-        })) {
-        return fail(std::string("replacement is ") + state_name(adapter.find(2)->state));
-    }
-    report.steps.push_back(std::string("replaced with @ ") + decimal::format_price(lower) + ": " +
-                           state_name(adapter.find(2)->state));
-
-    if (adapter.find(2)->state == BrokerAdapter::OrderState::Working) {
-        adapter.cancel(2, next());
-        if (!wait_for(2, [](const auto& o) { return o.state == BrokerAdapter::OrderState::Done; })) {
-            return fail("the cancel did not complete");
+    const auto settled = [](const BrokerAdapter::TrackedOrder& o) {
+        return o.state != BrokerAdapter::OrderState::AwaitingOriginal &&
+               o.state != BrokerAdapter::OrderState::Unknown;
+    };
+    if (!wait_for(2, settled) || adapter.find(2)->state != BrokerAdapter::OrderState::Working) {
+        const auto* original = adapter.find(1);
+        if (original->booked > 0) {
+            report.final_state = adapter.state();
+            return fail("the original order filled " + std::to_string(original->booked) +
+                        " before the replace; check the paper account");
         }
-        report.steps.push_back("canceled");
+        return fail(std::string("the replacement is ") + state_name(adapter.find(2)->state));
     }
+    report.steps.push_back(std::string("replaced with @ ") + decimal::format_price(lower) + ": working as " +
+                           adapter.find(2)->broker_order_id);
+
+    adapter.cancel(2, next());
+    if (!wait_for(2, [](const auto& o) { return o.state == BrokerAdapter::OrderState::Done; }) ||
+        adapter.find(2)->broker_status != BrokerOrderStatus::Canceled) {
+        return fail(std::string("the cancel did not complete: the replacement is ") +
+                    state_name(adapter.find(2)->state));
+    }
+    report.steps.push_back("canceled");
     adapter.poll(next());
     report.final_state = adapter.state();
+    if (report.final_state.fills_applied != 0) {
+        return fail("orders filled during the session; check the paper account");
+    }
     report.steps.push_back("position " + std::to_string(report.final_state.position) + " after " +
                            std::to_string(report.final_state.fills_applied) + " fills");
 

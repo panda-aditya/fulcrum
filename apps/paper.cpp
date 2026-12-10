@@ -5,7 +5,10 @@
 // Checks the paper account holds no position or open orders in SYMBOL
 // (default SPY), places a 1-share buy limit 5% below the bid, replaces it
 // a cent lower, cancels it, and checks the journal replays to the same
-// state. The journal is written to JOURNAL (default paper-journal.jsonl).
+// state. The journal is written to JOURNAL (default
+// paper-journal-<time>.jsonl); an existing file is never overwritten, since
+// after a failed run it is the record needed to recover. Each run uses its
+// own client_order_id prefix, so Alpaca never sees one twice.
 //
 // The endpoint is fixed to paper-api.alpaca.markets. Keys are read from
 // the environment, sent only as request headers, and never printed.
@@ -41,8 +44,12 @@ std::string env(const char* name) {
 int main(int argc, char** argv) {
     using namespace fulcrum::broker;
 
+    const std::int64_t start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+    const std::string run_id = std::to_string(start_ns / 1'000'000'000);
     const std::string symbol = argc > 1 ? argv[1] : "SPY";
-    const std::string journal_path = argc > 2 ? argv[2] : "paper-journal.jsonl";
+    const std::string journal_path = argc > 2 ? argv[2] : "paper-journal-" + run_id + ".jsonl";
 
     AlpacaConfig config; // paper endpoints
     config.key_id = env("APCA_API_KEY_ID");
@@ -52,9 +59,10 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    std::ofstream journal(journal_path, std::ios::trunc);
-    if (!journal) {
-        std::cerr << "cannot write " << journal_path << '\n';
+    std::ofstream journal;
+    if (!open_new_journal(journal_path, journal)) {
+        std::cerr << "cannot create " << journal_path << " (if it exists, it may be needed to recover an "
+                  << "earlier run: pass a new path)\n";
         return 2;
     }
 
@@ -64,9 +72,8 @@ int main(int argc, char** argv) {
 
         SmokeOptions options;
         options.symbol = symbol;
-        options.start = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count();
+        options.client_id_prefix = "fulcrum-" + run_id + "-";
+        options.start = start_ns;
         options.wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(500)); };
         options.journal_sink = &journal;
 

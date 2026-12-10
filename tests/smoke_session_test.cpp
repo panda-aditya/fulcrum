@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <nlohmann/json.hpp>
 
@@ -18,6 +20,7 @@ public:
     std::string quote = R"({"symbol":"SPY","quote":{"bp":450.12,"ap":450.14,"bs":1,"as":1}})";
     int open_elsewhere = 0;
     int cancel_delay = 2;
+    bool reject_second_order = false;
     std::vector<HttpRequest> requests;
 
     HttpResponse send(const HttpRequest& r) override {
@@ -37,6 +40,7 @@ public:
         if (r.method == "GET" && r.url.rfind(trading + "/v2/account/activities/FILL", 0) == 0) return {200, "[]"};
         if (r.method == "POST" && r.url == trading + "/v2/orders") {
             const json body = json::parse(r.body);
+            if (reject_second_order && !orders_.empty()) return {403, R"({"message":"insufficient buying power"})"};
             const std::string id = "oid-" + std::to_string(orders_.size() + 1);
             orders_[id] = Order{body.at("client_order_id"), body.at("qty"), "new", -1};
             by_client_[body.at("client_order_id")] = id;
@@ -170,6 +174,44 @@ TEST(SmokeSession, StopsWithoutAQuote) {
     const SmokeReport report = run_smoke_session(gateway, SmokeOptions{});
     EXPECT_FALSE(report.ok);
     EXPECT_TRUE(broker.bodies().empty());
+}
+
+TEST(SmokeSession, RejectedReplacementIsAFailure) {
+    FakeAlpaca broker;
+    broker.reject_second_order = true;
+    AlpacaGateway gateway(config(), broker);
+    const SmokeReport report = run_smoke_session(gateway, SmokeOptions{});
+    EXPECT_FALSE(report.ok);
+    EXPECT_EQ(report.failure, "the replacement is rejected");
+}
+
+TEST(SmokeSession, UsesTheGivenClientIdPrefix) {
+    FakeAlpaca broker;
+    AlpacaGateway gateway(config(), broker);
+    SmokeOptions options;
+    options.client_id_prefix = "fulcrum-1700000000-";
+    ASSERT_TRUE(run_smoke_session(gateway, options).ok);
+    EXPECT_NE(broker.bodies()[0].find(R"("client_order_id":"fulcrum-1700000000-1")"), std::string::npos);
+}
+
+TEST(SmokeSession, AnExistingJournalIsNeverOverwritten) {
+    const auto path = (std::filesystem::temp_directory_path() / "fulcrum-journal-test.jsonl").string();
+    std::filesystem::remove(path);
+    {
+        std::ofstream first;
+        ASSERT_TRUE(open_new_journal(path, first));
+        first << "{\"seq\":0}\n";
+    }
+    std::ofstream second;
+    EXPECT_FALSE(open_new_journal(path, second));
+    EXPECT_FALSE(second.is_open());
+    {
+        std::ifstream in(path);
+        std::string line;
+        std::getline(in, line);
+        EXPECT_EQ(line, "{\"seq\":0}");
+    }
+    std::filesystem::remove(path);
 }
 
 TEST(SmokeSession, LegalPriceAtOrBelow) {
