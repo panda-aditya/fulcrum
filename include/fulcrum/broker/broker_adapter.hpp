@@ -4,6 +4,8 @@
 #include "fulcrum/position_keeper.hpp"
 #include "fulcrum/risk_engine.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -154,6 +156,8 @@ public:
     // Throws std::invalid_argument for a bad config: max_abs_price out of
     // range, a non-positive limit, or position limits too large for
     // max_abs_price (the same bound as Venue::register_account).
+    // With a journal, every input and every gateway call and answer is
+    // appended to it (see journal.hpp).
     BrokerAdapter(AdapterConfig config, BrokerGateway& gateway, Journal* journal = nullptr);
 
     // Fresh start: asks the broker for the symbol's position and open
@@ -166,6 +170,11 @@ public:
     // fills and statuses, then enables orders only if the broker's position
     // and open order count match the adapter's.
     bool reconcile(Timestamp now);
+
+    // Disables orders until reconcile() succeeds. restore() calls it after
+    // rebuilding an adapter from a journal: what the journal says may be
+    // out of date, so nothing is sent until the broker has confirmed it.
+    void require_reconcile();
 
     // Limit orders only. `type` Market and `time_in_force` FOK are refused.
     SubmitOutcome submit(OrderId id, Side side, OrderType type, Price limit_price, Quantity quantity,
@@ -224,6 +233,8 @@ private:
     bool started_ = false;
     bool halted_ = false;
     std::string start_failure_;
+
+    void record(nlohmann::json entry);
 
     // Gateway calls, journalled when a journal is attached.
     SubmitResponse call_submit(const OrderIntent& intent);

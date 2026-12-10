@@ -1,6 +1,7 @@
 #include "fulcrum/broker/broker_adapter.hpp"
 
 #include "fulcrum/broker/decimal.hpp"
+#include "fulcrum/broker/journal.hpp"
 #include "fulcrum/checked_math.hpp"
 
 #include <algorithm>
@@ -79,6 +80,7 @@ BrokerAdapter::BrokerAdapter(AdapterConfig config, BrokerGateway& gateway, Journ
 
 bool BrokerAdapter::start(Timestamp now) {
     advance_clock(now);
+    record(journal_detail::input("start", now));
     if (started_) return true;
     if (!orders_.empty() || fills_applied_ != 0 || !fill_cursor_.empty()) {
         start_failure_ = "the adapter already has history: use reconcile()";
@@ -103,6 +105,7 @@ bool BrokerAdapter::start(Timestamp now) {
 
 bool BrokerAdapter::reconcile(Timestamp now) {
     advance_clock(now);
+    record(journal_detail::input("reconcile", now));
     started_ = false;
     sync();
     if (any_unknown()) {
@@ -127,9 +130,25 @@ bool BrokerAdapter::reconcile(Timestamp now) {
     return true;
 }
 
+void BrokerAdapter::require_reconcile() {
+    record(journal_detail::input("require_reconcile", last_timestamp_.value_or(0)));
+    started_ = false;
+    start_failure_ = "restored from a journal: reconcile() first";
+}
+
 BrokerAdapter::SubmitOutcome BrokerAdapter::submit(OrderId id, Side side, OrderType type, Price limit_price,
                                                    Quantity quantity, TimeInForce time_in_force, Timestamp now) {
     advance_clock(now);
+    {
+        nlohmann::json in = journal_detail::input("submit", now);
+        in["id"] = id;
+        in["side"] = journal_detail::side(side);
+        in["type"] = type == OrderType::Market ? "market" : "limit";
+        in["price"] = limit_price;
+        in["qty"] = quantity;
+        in["tif"] = journal_detail::tif(time_in_force);
+        record(std::move(in));
+    }
     SubmitOutcome outcome;
     if (auto refusal = local_refusal(id, type, limit_price, quantity, time_in_force)) {
         outcome.refusal = refusal;
@@ -168,6 +187,14 @@ BrokerAdapter::SubmitOutcome BrokerAdapter::submit(OrderId id, Side side, OrderT
 BrokerAdapter::SubmitOutcome BrokerAdapter::replace(OrderId id, OrderId new_id, Price new_price,
                                                     Quantity new_quantity, Timestamp now) {
     advance_clock(now);
+    {
+        nlohmann::json in = journal_detail::input("replace", now);
+        in["id"] = id;
+        in["new_id"] = new_id;
+        in["price"] = new_price;
+        in["qty"] = new_quantity;
+        record(std::move(in));
+    }
     SubmitOutcome outcome;
     auto it = orders_.find(id);
     if (it == orders_.end() || it->second.state != OrderState::Working || it->second.broker_terminal ||
@@ -221,6 +248,11 @@ BrokerAdapter::SubmitOutcome BrokerAdapter::replace(OrderId id, OrderId new_id, 
 
 bool BrokerAdapter::cancel(OrderId id, Timestamp now) {
     advance_clock(now);
+    {
+        nlohmann::json in = journal_detail::input("cancel", now);
+        in["id"] = id;
+        record(std::move(in));
+    }
     auto it = orders_.find(id);
     if (it == orders_.end()) return false;
     TrackedOrder& order = it->second;
@@ -240,22 +272,29 @@ void BrokerAdapter::update_quote(Price bid, Price ask, Timestamp now) {
         throw std::invalid_argument("BrokerAdapter::update_quote: need 0 < bid < ask <= max_abs_price");
     }
     advance_clock(now);
+    nlohmann::json in = journal_detail::input("quote", now);
+    in["bid"] = bid;
+    in["ask"] = ask;
+    record(std::move(in));
     quote_ = Quote{bid, ask};
 }
 
 void BrokerAdapter::poll(Timestamp now) {
     advance_clock(now);
+    record(journal_detail::input("poll", now));
     if (!started_) return;
     sync();
 }
 
 void BrokerAdapter::engage_kill_switch(Timestamp now) {
     advance_clock(now);
+    record(journal_detail::input("kill", now));
     engage_kill_switch_internal();
 }
 
 void BrokerAdapter::disengage_kill_switch(Timestamp now) {
     advance_clock(now);
+    record(journal_detail::input("unkill", now));
     risk_.disengage_kill_switch(config_.account);
 }
 
@@ -548,10 +587,57 @@ void BrokerAdapter::sync() {
 
 // ---------------------------------------------------------------- gateway
 
-SubmitResponse BrokerAdapter::call_submit(const OrderIntent& intent) { return gateway_.submit(intent); }
-CancelResponse BrokerAdapter::call_cancel(const std::string& id) { return gateway_.cancel(id); }
-LookupResponse BrokerAdapter::call_lookup(const std::string& id) { return gateway_.lookup(id); }
-FillPage BrokerAdapter::call_fills(const std::string& after) { return gateway_.fills_after(after); }
-Baseline BrokerAdapter::call_baseline() { return gateway_.baseline(config_.symbol); }
+// Each call is journalled before it goes out and its answer after, so a
+// crash in between leaves a call without an answer: replay treats it as
+// Ambiguous, which is what it was.
+
+void BrokerAdapter::record(nlohmann::json entry) {
+    if (journal_) journal_->append(std::move(entry));
+}
+
+SubmitResponse BrokerAdapter::call_submit(const OrderIntent& intent) {
+    nlohmann::json call = journal_detail::call("submit");
+    call["intent"] = to_json(intent);
+    record(std::move(call));
+    SubmitResponse r = gateway_.submit(intent);
+    record(journal_detail::result("submit", to_json(r)));
+    return r;
+}
+
+CancelResponse BrokerAdapter::call_cancel(const std::string& id) {
+    nlohmann::json call = journal_detail::call("cancel");
+    call["broker_order_id"] = id;
+    record(std::move(call));
+    CancelResponse r = gateway_.cancel(id);
+    record(journal_detail::result("cancel", to_json(r)));
+    return r;
+}
+
+LookupResponse BrokerAdapter::call_lookup(const std::string& id) {
+    nlohmann::json call = journal_detail::call("lookup");
+    call["client_order_id"] = id;
+    record(std::move(call));
+    LookupResponse r = gateway_.lookup(id);
+    record(journal_detail::result("lookup", to_json(r)));
+    return r;
+}
+
+FillPage BrokerAdapter::call_fills(const std::string& after) {
+    nlohmann::json call = journal_detail::call("fills_after");
+    call["after"] = after;
+    record(std::move(call));
+    FillPage r = gateway_.fills_after(after);
+    record(journal_detail::result("fills_after", to_json(r)));
+    return r;
+}
+
+Baseline BrokerAdapter::call_baseline() {
+    nlohmann::json call = journal_detail::call("baseline");
+    call["symbol"] = config_.symbol;
+    record(std::move(call));
+    Baseline r = gateway_.baseline(config_.symbol);
+    record(journal_detail::result("baseline", to_json(r)));
+    return r;
+}
 
 } // namespace fulcrum::broker

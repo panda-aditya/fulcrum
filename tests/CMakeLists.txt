@@ -27,6 +27,7 @@ if(TARGET fulcrum_broker)
         broker_decimal_test.cpp
         alpaca_messages_test.cpp
         broker_adapter_test.cpp
+        broker_journal_test.cpp
     )
     target_link_libraries(fulcrum_tests PRIVATE fulcrum_broker)
 endif()

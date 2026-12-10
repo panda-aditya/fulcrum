@@ -58,6 +58,7 @@ if(FULCRUM_BUILD_BROKER)
         src/broker/http_transport.cpp
         src/broker/alpaca_messages.cpp
         src/broker/broker_adapter.cpp
+        src/broker/journal.cpp
     )
     target_link_libraries(fulcrum_broker PUBLIC fulcrum_core nlohmann_json::nlohmann_json)
 
