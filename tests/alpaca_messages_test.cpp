@@ -61,7 +61,7 @@ TEST(AlpacaMessages, ParsesFillsWithSubPennyPrices) {
          "symbol":"SPY","order_id":"oid-2"}])");
     const auto fills = parse_fills(j);
     ASSERT_EQ(fills.size(), 2u);
-    EXPECT_EQ(fills[0], (Fill{"20240102093000123::a1", "oid-1", "SPY", Side::Buy, 4'501'234, 4}));
+    EXPECT_EQ(fills[0], (Fill{"20240102093000123::a1", "oid-1", "SPY", Side::Buy, 4'501'234, 4, {}}));
     EXPECT_EQ(fills[1].side, Side::Sell);
     EXPECT_EQ(fills[1].price, 4'501'300);
 }

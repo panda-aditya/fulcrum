@@ -286,7 +286,9 @@ TEST(BrokerJournal, RestoreFromAnyCutSendsNothingBeforeReconcile) {
         // And what it holds is never less than what the live adapter had
         // reserved at that point (here: never negative, never released).
         for (const auto& o : restored.state().orders) {
-            if (o.state == BrokerAdapter::OrderState::Unknown) EXPECT_GT(o.quantity, 0u);
+            if (o.state == BrokerAdapter::OrderState::Unknown) {
+                EXPECT_GT(o.quantity, 0u);
+            }
         }
         restored.reconcile(t + 10'000); // may or may not succeed; must not throw
     }
