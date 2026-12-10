@@ -186,7 +186,7 @@ It also fails if trades, cancels, replaces, self-trade cancels, kills or any of 
 
 ## Performance
 
-`fulcrum_bench` times every call into the book, the engine or the venue on one thread, using the CPU's time-stamp counter, over 1,000,000 seeded messages after 100,000 of warmup. Each figure below is the median of 5 repeats. These are service times inside the process, not wire-to-wire latency, and each includes about 20 ns of timer overhead.
+`fulcrum_bench` times every call into the book, the engine or the venue on one thread, using the CPU's time-stamp counter where the OS exposes it, over 1,000,000 seeded messages after 100,000 of warmup. Each figure below is the median of 5 repeats. These are service times inside the process, not wire-to-wire latency, and each includes about 20 ns of timer overhead.
 
 Release build, MSVC, AMD Ryzen 9 8945HS laptop on AC power, pinned to one core:
 
@@ -202,7 +202,19 @@ In `venue`, an order that trades takes 683 ns at P50 and 1.6 µs at P99. One tha
 
 **The optimization.** The first baseline showed `engine-fok` at 34.7k calls/s against 3.4M for `engine`. A fill-or-kill that couldn't fill took 159 µs at P50: the check that decides whether it can fill added up every resting order on the opposite side of the book first. It now walks orders best first and stops once the answer is known. `engine-fok` went from 34.7k to 4.1M calls/s, and that P50 from 159 µs to 70 ns. Every replay and benchmark hash is unchanged, so the same orders are accepted and filled. The other workloads send no fill-or-kill orders. Run back to back against the old build, `venue` stays within 1%.
 
-The full tables, the build and machine details, the paired before/after runs, and how to reproduce them are in [`bench/results/`](bench/results/README.md). Linux/GCC numbers aren't there yet.
+**Linux and GCC.** The same laptop running Ubuntu under WSL2, built with GCC 15.2. Every result hash matches the MSVC build:
+
+| Workload | Throughput | P50 | P90 | P99 | P99.9 |
+|---|---|---|---|---|---|
+| `book` | 15.9M calls/s | 70 ns | 100 ns | 240 ns | 411 ns |
+| `engine` | 6.2M calls/s | 131 ns | 401 ns | 815 ns | 1.5 µs |
+| `engine-fok` | 6.4M calls/s | 110 ns | 341 ns | 703 ns | 1.3 µs |
+| `venue` | 3.6M calls/s | 281 ns | 671 ns | 1.5 µs | 3.8 µs |
+| `venue-strict` | 17.5M calls/s | 70 ns | 111 ns | 361 ns | 903 ns |
+
+Against MSVC on the same commit, run the same hour, the GCC build has 1.5 to 2 times the throughput on every workload that matches orders, and about the same on `venue-strict`. The cause hasn't been profiled. Under WSL the timer is `steady_clock`, because the virtual machine hides the invariant-TSC flag, and runs drift more: up to about 15% between two full runs.
+
+The full tables, the build and machine details, the paired before/after runs, the Linux runs, and how to reproduce them are in [`bench/results/`](bench/results/README.md).
 
 ## Market data replay
 

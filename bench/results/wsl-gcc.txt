@@ -1,0 +1,72 @@
+fulcrum_bench e516440cdeb9 | Release | gcc 15.2.0 | libstdc++ 20260321
+Linux 6.18.33.2-microsoft-standard-WSL2 | AMD Ryzen 9 8945HS w/ Radeon 780M Graphics | 16 logical cores | pinned to core 1
+timer: std::chrono::steady_clock, 1.0000 ns/tick, resolution <= 10 ns, empty timed region 20 ns (median of 1000000; included in every latency below)
+seed 42, 1000000 events after 100000 warmup, 5 repeats
+
+== book ==  1000000 measured messages after 100000 warmup
+   calls 1000000, skipped 0, trades 0, resting orders 200 -> 324, result hash 0x435509a5f21915c3
+   latency in ns, median across repeats [min-max]; + marks a value beyond 10 s
+   operation            count                 mean                  p50                  p90                  p99                p99.9               p99.99                  max
+   add / no trade      500062     73.7 [73.1-75.6]     70.0 [61.0-70.0]                 90.0        221 [190-230]        381 [381-411]    9279 [4671-12159] 68248 [59472-129542]
+   cancel              499938     86.6 [85.8-89.6]                 80.0        100 [100-110]        251 [241-251]        431 [421-501]    8511 [1535-12991] 69139 [38092-111648]
+   all                1000000     80.2 [79.7-82.2]                 70.0                  100        240 [221-241]        411 [401-461]    8575 [2991-12095] 73047 [62306-129542]
+   throughput: 15930930 calls/s [15142749-16049879]
+
+== engine ==  1000000 measured messages after 100000 warmup
+   calls 752113, skipped 247887, trades 501169, resting orders 6945 -> 76187, result hash 0x4df669f2512f846d
+   self-trade cancels                 71527
+   latency in ns, median across repeats [min-max]; + marks a value beyond 10 s
+   operation            count                 mean                  p50                  p90                  p99                p99.9               p99.99                  max
+   add / no trade      410677        180 [141-191]        100 [100-110]        341 [240-371]        731 [531-783]      1239 [923-1335]  17407 [13375-19071] 3041531 [956487-5640254]
+   traded              288858        257 [226-288]        180 [161-200]        471 [371-491]        931 [691-975]     1919 [1167-2007]  20351 [14911-22527] 107541 [81733-23491986]
+   cancel               52578        197 [141-232]        161 [120-210]        361 [240-391]        591 [431-643]      1095 [651-1759]  18815 [16383-23039] 42339 [31780-165920]
+   all                 752113        209 [185-221]        131 [120-150]        401 [301-421]        815 [611-863]     1519 [1031-1663]  19455 [14975-20607] 3365966 [956487-23491986]
+   throughput: 6192669 calls/s [4701695-6914807]
+
+== engine-fok ==  1000000 measured messages after 100000 warmup
+   calls 732376, skipped 267624, trades 460205, resting orders 4304 -> 47698, result hash 0xf2bff0845c8f2d13
+   FOK unfilled                       94246
+   self-trade cancels                 64004
+   latency in ns, median across repeats [min-max]; + marks a value beyond 10 s
+   operation            count                 mean                  p50                  p90                  p99                p99.9               p99.99                  max
+   add / no trade      336947        158 [132-184]        100 [100-101]        291 [211-331]        643 [471-715]      1127 [835-1167]  17151 [13439-18687] 2138844 [961936-5480986]
+   traded              268342        221 [202-245]        170 [160-181]        411 [351-461]        795 [663-883]     1543 [1167-1679]  16127 [15423-21631] 68418 [63078-556790]
+   cancel               32841        206 [142-233]        171 [100-220]        371 [251-391]        603 [471-603]      1159 [743-1679]  19455 [15871-25471] 53410 [42082-142276]
+   rejected             94246      94.7 [75.9-113]                 50.0        230 [141-261]        563 [401-631]       995 [703-1047]   12095 [2255-19071]  49222 [31159-91410]
+   all                 732376        176 [151-199]        110 [101-130]        341 [281-391]        703 [571-775]      1303 [975-1375]  15551 [13759-19199] 2138844 [961936-5480986]
+   throughput: 6422151 calls/s [5946294-6650739]
+
+== venue ==  1000000 measured messages after 100000 warmup
+   calls 1000000, skipped 0, trades 501169, resting orders 6945 -> 76187, result hash 0x4dd417eb77aa9302
+   status: Accepted                   752113
+   status: UnknownOrder               247887
+   latency in ns, median across repeats [min-max]; + marks a value beyond 10 s
+   operation            count                 mean                  p50                  p90                  p99                p99.9               p99.99                  max
+   add / no trade      410677        298 [225-302]        180 [160-190]        471 [361-481]      1087 [683-1247]    2911 [1319-17151]  30463 [19455-35071] 2987450 [2489349-5385708]
+   traded              288858        597 [495-603]        481 [431-501]        875 [723-903]     1927 [1175-1999]    5055 [3487-18815]  39935 [28031-47359] 152565 [94301-343762]
+   cancel               52578        510 [339-559]        411 [291-481]        831 [563-863]      1679 [983-1919]   17279 [2303-19199]  35071 [16319-36607] 50975 [45936-147290]
+   rejected            247887        231 [136-260]       130 [70.0-150]        471 [311-551]      1135 [663-1247]    3151 [1143-15935]  28543 [18559-31487] 115576 [40606-268521]
+   all                1000000        380 [287-390]        281 [210-301]        671 [551-695]      1519 [955-1607]    3823 [1943-17407]  34815 [22143-35071] 2987450 [2489349-5385708]
+   throughput: 3572426 calls/s [3414682-3850687]
+
+== venue-strict ==  1000000 measured messages after 100000 warmup
+   calls 1000000, skipped 0, trades 4753, resting orders 282 -> 659, result hash 0x537843a72a1551c4
+   reject: KillSwitch                 174253
+   reject: OrderNotional              35684
+   reject: OrderQuantity              137788
+   reject: PositionLimit              266195
+   reject: PriceBand                  21629
+   reject: RateLimited                55829
+   status: Accepted                   8934
+   status: Rejected                   691378
+   status: UnknownOrder               299688
+   latency in ns, median across repeats [min-max]; + marks a value beyond 10 s
+   operation            count                 mean                  p50                  p90                  p99                p99.9               p99.99                  max
+   add / no trade        4928        296 [240-314]        230 [200-250]        471 [361-543]       875 [671-1055]     2143 [1343-7839]   18204 [7885-31358]   18204 [7885-31358]
+   traded                3229        807 [656-861]        595 [543-691]     1335 [1103-1447]     2335 [2079-2735]    7711 [4063-18815] 24186 [14477-149209] 24186 [14477-149209]
+   cancel                 777        218 [183-268]        170 [151-211]        381 [281-451]        663 [451-835]      1373 [801-4228]      1373 [801-4228]      1373 [801-4228]
+   rejected            991066     83.0 [69.8-92.3]     70.0 [61.0-70.0]       110 [90.0-200]        321 [160-341]        543 [321-623]   10239 [1199-12095] 100758 [67365-156622]
+   all                1000000     86.6 [72.8-95.8]     70.0 [61.0-70.0]       111 [90.0-201]        361 [221-371]       903 [755-1039]   11519 [2607-12479] 100758 [67365-156622]
+   throughput: 17478712 calls/s [17199362-17976483]
+
+wrote /home/aditya/linux-gcc.json
