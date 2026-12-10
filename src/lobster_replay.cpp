@@ -170,10 +170,12 @@ void Replayer::release(OrderId internal, bool early, std::optional<Quantity> fee
     if (venue_ref().book().contains(internal)) return;
     if (auto it = internal_to_feed_.find(internal); it != internal_to_feed_.end()) {
         if (early) removed_early_[it->second] = feed_remaining;
+        exposed_.erase(it->second);
         feed_to_internal_.erase(it->second);
         internal_to_feed_.erase(it);
     }
     if (auto it = anonymous_by_id_.find(internal); it != anonymous_by_id_.end()) {
+        exposed_anonymous_.erase(internal);
         auto queue = anonymous_.find(it->second);
         queue->second.erase(std::find(queue->second.begin(), queue->second.end(), internal));
         if (queue->second.empty()) anonymous_.erase(queue);
@@ -184,18 +186,23 @@ void Replayer::release(OrderId internal, bool early, std::optional<Quantity> fee
 // After any venue result: forget every order that left the book, through a
 // fill, a kill switch or self-trade prevention. Only `expected` left because
 // the feed said so.
-void Replayer::release_gone(const Venue::Result& result, std::optional<OrderId> expected) {
+void Replayer::release_gone(const Venue::Result& result, std::optional<OrderId> expected,
+                            const std::map<OrderId, Quantity>* named) {
     // Cancels first: an order the feed expected to trade may also have been
     // cancelled in the same message, and then it left early.
     for (const auto& c : result.self_trade_cancelled) release(c.order_id, true, c.quantity);
     for (OrderId id : result.kill_cancelled) release(id, true);
     // Then fills. An order another fill removed had exactly what was filled
-    // from it, and the feed still thinks that rests.
+    // from it, and the feed still thinks that rests, unless an earlier
+    // message of the same sweep named it.
     std::map<OrderId, Quantity> filled;
     for (const Trade& t : result.trades) {
         filled[t.aggressor_order_id == t.buy_order_id ? t.sell_order_id : t.buy_order_id] += t.quantity;
     }
-    for (const auto& [resting, quantity] : filled) release(resting, resting != expected, quantity);
+    for (const auto& [resting, quantity] : filled) {
+        const bool was_named = named != nullptr && named->count(resting) != 0;
+        release(resting, resting != expected && !was_named, quantity);
+    }
 }
 
 // A stale event: the feed is still using an order we removed early. Retire
@@ -222,6 +229,53 @@ bool Replayer::out_of_view(Side side, Price price) const {
 void Replayer::set_view(const BookRow& row) {
     view_worst_bid_ = row.bids.size() == levels_ ? std::optional<Price>(row.bids.back().price) : std::nullopt;
     view_worst_ask_ = row.asks.size() == levels_ ? std::optional<Price>(row.asks.back().price) : std::nullopt;
+}
+
+// After a message: the view becomes this row's. Known orders at prices
+// that leave it can lose size to messages the file leaves out.
+void Replayer::move_view(const BookRow& row) {
+    const std::optional<Price> bid = view_worst_bid_, ask = view_worst_ask_;
+    set_view(row);
+    mark_exposed(Side::Buy, bid, view_worst_bid_);
+    mark_exposed(Side::Sell, ask, view_worst_ask_);
+}
+
+void Replayer::mark_exposed(Side side, std::optional<Price> before, std::optional<Price> after) {
+    if (!after) return; // the whole side is in view
+    const auto worse = [side](Price a, Price b) { return side == Side::Buy ? a < b : a > b; };
+    if (before && !worse(*before, *after)) return; // the view didn't narrow
+    // Leaving view: beyond the new edge, and not beyond the old one.
+    const auto leaving = [&](Price p) { return worse(p, *after) && (!before || !worse(p, *before)); };
+    const OrderBook& book = venue().book();
+    for (std::size_t n = levels_ * 2;; n *= 2) {
+        const auto ours = side == Side::Buy ? book.bid_levels(n) : book.ask_levels(n);
+        if (ours.size() == n && (!before || !worse(ours.back().first, *before))) continue;
+        for (const auto& [price, quantity] : ours) {
+            if (!leaving(price)) continue;
+            for (OrderId id : book.orders_at(side, price)) {
+                if (auto feed = internal_to_feed_.find(id); feed != internal_to_feed_.end()) {
+                    exposed_.insert(feed->second);
+                } else if (anonymous_by_id_.count(id) != 0) {
+                    exposed_anonymous_.insert(id);
+                }
+            }
+        }
+        break;
+    }
+}
+
+// Whether orders at a price can have lost size, or been joined, through
+// messages the file left out: a resync changed it, or something resting
+// there was out of view.
+bool Replayer::been_out_of_view(Side side, Price price) const {
+    if (resynced_prices_.count({side, price}) != 0) return true;
+    for (OrderId id : venue().book().orders_at(side, price)) {
+        if (exposed_anonymous_.count(id) != 0) return true;
+        if (auto feed = internal_to_feed_.find(id); feed != internal_to_feed_.end() && exposed_.count(feed->second) != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Sets prices to what the row shows. Normally only prices that have just
@@ -290,16 +344,21 @@ void Replayer::add_anonymous(Side side, Price price, Quantity quantity, Timestam
         problem(line);
         return;
     }
+    rest_anonymous(side, price, quantity, time, line);
+    add_volume(added, quantity, line);
+}
+
+std::optional<OrderId> Replayer::rest_anonymous(Side side, Price price, Quantity quantity, Timestamp time,
+                                                std::size_t line) {
     const OrderId id = allocate(line);
     const auto result =
         venue_ref().submit({id, kPassive, side, OrderType::Limit, price, quantity, TimeInForce::GTC}, time);
     record(result, line);
     release_gone(result, std::nullopt);
-    if (venue_ref().book().contains(id)) {
-        anonymous_[{side, price}].push_back(id);
-        anonymous_by_id_[id] = {side, price};
-    }
-    add_volume(added, quantity, line);
+    if (!venue_ref().book().contains(id)) return std::nullopt;
+    anonymous_[{side, price}].push_back(id);
+    anonymous_by_id_[id] = {side, price};
+    return id;
 }
 
 // Takes `excess` from the back of the queue at a price: which orders the
@@ -332,12 +391,19 @@ void Replayer::trim(Side side, Price price, Quantity excess, Timestamp time, std
 
 // Takes `quantity` from the back of the queue at a price, for an event
 // whose own order a trim already removed. Returns what it couldn't take.
+// What it takes from a known order is remembered, as for a trim.
 Quantity Replayer::take_from_back(Side side, Price price, Quantity quantity, Timestamp time, std::size_t line) {
     const std::vector<OrderId> queue = venue_ref().book().orders_at(side, price);
     for (auto it = queue.rbegin(); it != queue.rend() && quantity > 0; ++it) {
         const Quantity resting = venue_ref().book().get_order(*it).quantity;
         const Quantity take = std::min(resting, quantity);
         quantity -= take;
+        if (auto feed = internal_to_feed_.find(*it); feed != internal_to_feed_.end()) {
+            Trimmed& t = trimmed_[feed->second];
+            t.side = side;
+            t.price = price;
+            add_volume(t.quantity, take, line);
+        }
         if (take < resting) {
             record(venue_ref().reduce(*it, kPassive, resting - take, time), line);
         } else {
@@ -466,6 +532,7 @@ void Replayer::initialise(const Message& first, const BookRow& row, std::size_t 
         if (auto id = rest(first.side, first.price, first.size)) {
             feed_to_internal_[first.order_id] = *id;
             internal_to_feed_[*id] = first.order_id;
+            if (out_of_view(first.side, first.price)) exposed_.insert(first.order_id);
         }
     }
 }
@@ -512,11 +579,11 @@ void Replayer::apply(const Message& message, const BookRow& row, std::size_t lin
                 a->second.erase(a->second.begin());
             }
         }
-        // An unknown order we hold nothing for, at a price that has crossed
-        // the window's edge: it was placed while out of view, and a resync
-        // netted it against orders the file lost cancels for. Those still
-        // rest, so this event comes off the back of the queue.
-        if (target.kind == TargetKind::Contradicted && resynced_prices_.count({message.side, message.price}) != 0) {
+        // An unknown order we hold nothing for, at a price that has been out
+        // of view: it was placed then, and netted against orders the file
+        // lost cancels for, which still rest here. So this event comes off
+        // the back of the queue.
+        if (target.kind == TargetKind::Contradicted && been_out_of_view(message.side, message.price)) {
             target = {TargetKind::Swapped};
         }
         switch (target.kind) {
@@ -551,12 +618,14 @@ void Replayer::apply(const Message& message, const BookRow& row, std::size_t lin
     case EventType::Halt:
         break; // counted; no visible book change
     }
-    resync(row, message.time, line, false);
+    if (!config_.complete) resync(row, message.time, line, false);
     if (!score(row, line) && config_.repair) {
         ++stats_.rows_repaired;
         resync(row, message.time, line, true);
     }
-    set_view(row);
+    // A complete file keeps row 1's view: only orders from before the file
+    // can rest unseen beyond it.
+    if (!config_.complete) move_view(row);
 }
 
 void Replayer::submit(const Message& message, std::size_t line) {
@@ -567,6 +636,7 @@ void Replayer::submit(const Message& message, std::size_t line) {
     }
     removed_early_.erase(message.order_id); // the id is being reused
     trimmed_.erase(message.order_id);
+    exposed_.erase(message.order_id);
     // Only possible once our book has diverged: LOBSTER logs a marketable
     // order as executions of the orders it hit, plus a submit for the rest.
     if (crosses(message.side, message.price, venue_ref().book())) {
@@ -577,20 +647,42 @@ void Replayer::submit(const Message& message, std::size_t line) {
     // Nasdaq's queue follows its order reference numbers, which it hands
     // out in arrival order. Orders entered before the open reach the file
     // as submits after the open, behind orders with higher numbers that
-    // they are really ahead of. Those known orders are taken out and sent
-    // again behind this one, so the venue sees Nasdaq's queue order.
-    std::vector<std::pair<OrderId, Quantity>> behind; // feed id, quantity, in queue order
+    // they are really ahead of. From the first of those on, everything at
+    // the price (anonymous liquidity too) is taken out and sent again behind
+    // this one, in the same order, so the venue sees Nasdaq's queue order.
+    struct Behind {
+        std::optional<OrderId> feed; // none: anonymous
+        Quantity quantity;
+        bool exposed;
+    };
+    std::vector<Behind> behind;
+    bool moving = false;
     for (OrderId resting : venue_ref().book().orders_at(message.side, message.price)) {
         const auto feed = internal_to_feed_.find(resting);
-        if (feed == internal_to_feed_.end() || feed->second < message.order_id) continue;
-        behind.emplace_back(feed->second, venue_ref().book().get_order(resting).quantity);
+        const bool known = feed != internal_to_feed_.end();
+        if (known && feed->second > message.order_id) moving = true;
+        if (!moving) continue;
+        Behind b{std::nullopt, venue_ref().book().get_order(resting).quantity, false};
+        if (known) {
+            b.feed = feed->second;
+            b.exposed = exposed_.count(feed->second) != 0;
+        } else {
+            b.exposed = exposed_anonymous_.count(resting) != 0;
+        }
+        behind.push_back(b);
         record(venue_ref().cancel(resting, kPassive, message.time), line);
         release(resting, false);
     }
     if (!behind.empty()) ++stats_.submits_requeued;
     rest_known(message.order_id, message.side, message.price, message.size, message.time, line);
-    for (const auto& [feed, quantity] : behind) {
-        rest_known(feed, message.side, message.price, quantity, message.time, line);
+    for (const Behind& b : behind) {
+        if (b.feed) {
+            rest_known(*b.feed, message.side, message.price, b.quantity, message.time, line);
+            if (b.exposed) exposed_.insert(*b.feed);
+        } else if (auto id = rest_anonymous(message.side, message.price, b.quantity, message.time, line);
+                   id && b.exposed) {
+            exposed_anonymous_.insert(*id);
+        }
     }
 }
 
@@ -624,7 +716,7 @@ void Replayer::cancel_part(const Message& message, const Target& target, bool is
                 release(*q, false);
             }
         }
-        if (left > 0 && resynced_prices_.count({message.side, message.price}) != 0) {
+        if (left > 0 && been_out_of_view(message.side, message.price)) {
             // Near the window's edge: the rest is netted into known orders.
             const Quantity still = take_from_back(message.side, message.price, left, message.time, line);
             add_volume(stats_.resync_swapped, left - still, line);
@@ -656,24 +748,25 @@ void Replayer::cancel_part(const Message& message, const Target& target, bool is
         record(venue_ref().reduce(target.internal, kPassive, remaining - message.size, message.time), line);
         return;
     }
-    // A delete removes all of it, whatever size LOBSTER reports; a partial
-    // cancel of all of it or more only makes sense near the window's edge.
-    // Once its price has crossed the window's edge, an order can have lost
-    // size to events the file left out, and resyncs only ever saw the net
-    // change at the price. Then sizes that don't add up are expected: what
-    // the feed says rests is right, and the difference goes to or comes
-    // from the back of the queue, as unknown liquidity.
-    const bool window_touched = trimmed > 0 || resynced_prices_.count({message.side, message.price}) != 0;
+    // A delete for less than rests: the order lost the difference to
+    // cancels the file left out, which is possible only if it rested out of
+    // view or a guess cut it. What the feed says rests is right; the
+    // difference, which a resync saw only netted with other changes at the
+    // price, still rests behind as unknown liquidity.
+    const bool exposed = exposed_.count(message.order_id) != 0;
     const Quantity short_by = is_delete && message.size < remaining ? remaining - message.size : 0;
-    if (short_by > 0 && window_touched) {
+    if (short_by > 0 && (exposed || trimmed > 0)) {
         record(venue_ref().cancel(target.internal, kPassive, message.time), line);
         release(target.internal, false);
         add_anonymous(message.side, message.price, short_by, message.time, line, stats_.resync_restored);
         trimmed_.erase(message.order_id);
         return;
     }
+    // More than rests: only what a guess took from it, which belonged to an
+    // order behind. A partial cancel of exactly what rests means the guess
+    // took the rest.
     const Quantity excess = message.size > remaining ? message.size - remaining : 0;
-    const bool fits = window_touched || (is_delete && message.size == remaining);
+    const bool fits = excess > 0 ? excess <= trimmed : (is_delete ? message.size == remaining : trimmed > 0);
     if (!fits) {
         ++stats_.inconsistent;
         problem(line);
@@ -705,9 +798,9 @@ void Replayer::swap(const Message& message, std::size_t line) {
 }
 
 void Replayer::execute(const Message& message, const Target& target, std::size_t line) {
-    // Guessed: what a trim or the window's edge did to the named order can
-    // make an otherwise right fill spill into the next order.
-    bool guessed = trimmed_.count(message.order_id) != 0;
+    // Guessed: what a trim or a take from the back did to the named order
+    // can make an otherwise right fill spill into the next order.
+    const bool guessed = trimmed_.count(message.order_id) != 0;
     if (target.kind == TargetKind::Known && venue_ref().book().contains(target.internal)) {
         const Order& order = venue_ref().book().get_order(target.internal);
         if (order.side != message.side || order.price != message.price) {
@@ -717,7 +810,6 @@ void Replayer::execute(const Message& message, const Target& target, std::size_t
         }
         if (message.size > order.quantity) {
             consume_trimmed(message.order_id, message.size - order.quantity, false);
-            guessed = guessed || resynced_prices_.count({message.side, message.price}) != 0;
         }
     }
 
@@ -741,16 +833,19 @@ void Replayer::execute(const Message& message, const Target& target, std::size_t
             if (t.price != message.price) s.off_price.insert(resting);
             if (resting == named) continue;
             // Taken in place of the named order: a later fill in this sweep
-            // may name it.
+            // may name it. If it rested out of view, the file may have
+            // cancelled it unseen, and then this fill can't be judged.
             if (auto f = internal_to_feed_.find(resting); f != internal_to_feed_.end()) {
                 s.taken[f->second] = resting;
+                if (exposed_.count(f->second) != 0) s.fills.back().guessed = true;
             } else if (auto a = anonymous_by_id_.find(resting); a != anonymous_by_id_.end()) {
                 s.taken_anonymous[a->second].push_back(resting);
+                if (exposed_anonymous_.count(resting) != 0) s.fills.back().guessed = true;
             }
         }
         tally_sweep();
     }
-    release_gone(result, target.internal);
+    release_gone(result, target.internal, &sweep_->named);
 }
 
 // Recounts the open sweep's executions: a fill agrees when, over the whole

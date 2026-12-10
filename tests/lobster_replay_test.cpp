@@ -82,10 +82,13 @@ TEST(LobsterReplay, Handwritten_SameHashEveryRun) {
 }
 
 // 3000 messages from tools/gen_lobster_fixture.py, whose orderbook file
-// comes from the generator's own Python book, not from this code.
+// comes from the generator's own Python book, not from this code. The file
+// holds every message, so nothing is taken from the rows.
 TEST(LobsterReplay, Synthetic_AgreesWithAnIndependentBook) {
+    ReplayConfig complete;
+    complete.complete = true;
     const ReplayReport r =
-        replay_strings(read_file("synthetic_message_5.csv"), read_file("synthetic_orderbook_5.csv"));
+        replay_strings(read_file("synthetic_message_5.csv"), read_file("synthetic_orderbook_5.csv"), complete);
     const ReplayStats& s = r.stats;
     EXPECT_EQ(s.messages, 3000u);
     EXPECT_EQ(s.rows_scored, 2999u);
@@ -413,6 +416,109 @@ TEST(LobsterWindow, PriceEnteringViewGetsAnonymousLiquidity) {
     EXPECT_TRUE(fully_agreed(s));
 }
 
+TEST(LobsterWindow, CompleteFileTakesNothingFromTheRows) {
+    // The same input read as a complete file: then nothing can rest unseen
+    // at 99, row 2 contradicts the messages, and that must show.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,3,1,10,100,1\n"
+        "1.2,4,7,5,99,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,99,30\n"
+        "9999999999,0,99,25\n";
+    ReplayConfig complete;
+    complete.complete = true;
+    const ReplayStats s = replay_strings(messages, book, complete).stats;
+    EXPECT_EQ(s.levels_resynced, 0u);
+    EXPECT_EQ(s.rows_agreed, 0u);
+    EXPECT_FALSE(fully_agreed(s));
+}
+
+TEST(LobsterWindow, ExecutionBeyondWhatAnOrderHeldIsWrong) {
+    // One level. Order 10 rests at 100, out of view while 101 is best; 100
+    // comes back holding 15, so 5 unknown rest behind it. Nothing ever cut
+    // order 10, so an execution of 12 from it can't be right.
+    const std::string messages =
+        "1.0,1,10,10,100,1\n"
+        "1.1,1,20,10,101,1\n"
+        "1.2,3,20,10,101,1\n"
+        "1.3,4,10,12,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,101,10\n"
+        "9999999999,0,100,15\n"
+        "9999999999,0,100,3\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.executions_wrong, 1u);
+    EXPECT_EQ(s.executions_after_resync, 0u);
+    EXPECT_FALSE(fully_agreed(s));
+}
+
+TEST(LobsterWindow, ShortDeleteOfAnOrderThatStayedInViewIsInconsistent) {
+    // Order 30 arrives after 100 came back and never leaves view, so no
+    // cancel of it can have been left out: a delete for 7 of its 10 is
+    // inconsistent.
+    const std::string messages =
+        "1.0,1,10,10,100,1\n"
+        "1.1,1,20,10,101,1\n"
+        "1.2,3,20,10,101,1\n"
+        "1.3,1,30,10,100,1\n"
+        "1.4,3,30,7,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,101,10\n"
+        "9999999999,0,100,15\n"
+        "9999999999,0,100,25\n"
+        "9999999999,0,100,15\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.inconsistent, 1u);
+    EXPECT_EQ(s.resync_restored, 0u);
+    EXPECT_FALSE(fully_agreed(s));
+}
+
+TEST(LobsterWindow, FillOfAnOrderThatWasOutOfViewCantBeJudged) {
+    // One level. Order 1 rests at 100 and goes out of view; unseen, it is
+    // cancelled and order 9 rests 15 there. When 100 comes back the replay
+    // still holds order 1 and adds 5 behind it, so the fill naming order 9
+    // takes order 1, which may be gone: counted apart, not as wrong.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,1,2,10,101,1\n"
+        "1.2,3,2,10,101,1\n"
+        "1.3,4,9,10,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,101,10\n"
+        "9999999999,0,100,15\n"
+        "9999999999,0,100,5\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.executions_after_resync, 1u);
+    EXPECT_EQ(s.executions_wrong, 0u);
+    EXPECT_EQ(s.rows_agreed, s.rows_scored);
+}
+
+TEST(LobsterWindow, UnknownOrderWhereAnOrderWasOutOfViewComesOffTheBack) {
+    // One level. Order 1 goes out of view; unseen, it is cancelled and
+    // order 9 rests 10 at 100. The row shows 10 again, so no resync; a
+    // delete of order 9 then takes the 10 from the back.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,1,2,10,101,1\n"
+        "1.2,3,2,10,101,1\n"
+        "1.3,3,9,10,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,101,10\n"
+        "9999999999,0,100,10\n"
+        "9999999999,0,-9999999999,0\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.levels_resynced, 0u);
+    EXPECT_EQ(s.resync_swapped, 10u);
+    EXPECT_EQ(s.contradicted, 0u);
+    EXPECT_EQ(s.rows_agreed, s.rows_scored);
+}
+
 TEST(LobsterWindow, OrderCancelledOutOfViewIsTrimmedFromTheBack) {
     // Two levels. B then C rest at 99; an order at 101 pushes 99 out of
     // view, C is cancelled unseen, 99 comes back holding 10.
@@ -568,6 +674,7 @@ TEST(LobsterWindow, WindowedFixtureAgreesOnEveryRowAndExecution) {
     EXPECT_EQ(s.rows_agreed, s.rows_scored);
     EXPECT_EQ(s.executions_agreed, 639u);
     EXPECT_EQ(s.executions_wrong, 0u);
+    EXPECT_EQ(s.executions_after_resync, 0u);
     EXPECT_EQ(s.levels_resynced, 8u);
     EXPECT_EQ(s.resync_added, 996u);
     EXPECT_EQ(s.resync_trimmed, 60u);
@@ -658,6 +765,29 @@ TEST(LobsterQueue, LowerReferenceNumberGoesAhead) {
     const ReplayStats s = replay_strings(messages, book).stats;
     EXPECT_EQ(s.submits_requeued, 1u);
     EXPECT_EQ(s.executions_agreed, 1u);
+    EXPECT_TRUE(fully_agreed(s));
+}
+
+TEST(LobsterQueue, AnonymousLiquidityBehindMovesBackToo) {
+    // One level. Order 10 rests at 100 and goes out of view; when 100 comes
+    // back, 5 unknown rest behind it. Order 8 was entered before order 10,
+    // so it goes ahead of both, and the unknown 5 stay last.
+    const std::string messages =
+        "1.0,1,10,10,100,1\n"
+        "1.1,1,20,10,101,1\n"
+        "1.2,3,20,10,101,1\n"
+        "1.3,1,8,10,100,1\n"
+        "1.4,4,8,10,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,101,10\n"
+        "9999999999,0,100,15\n"
+        "9999999999,0,100,25\n"
+        "9999999999,0,100,15\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.submits_requeued, 1u);
+    EXPECT_EQ(s.executions_agreed, 1u);
+    EXPECT_EQ(s.executions_wrong, 0u);
     EXPECT_TRUE(fully_agreed(s));
 }
 

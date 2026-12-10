@@ -1,11 +1,13 @@
 // fulcrum_replay: replays a LOBSTER message file through the venue and
 // checks the book against the matching orderbook file.
 //
-//   fulcrum_replay MESSAGE_FILE ORDERBOOK_FILE [--max-abs-price N] [--repair] [--expect-full-agreement]
+//   fulcrum_replay MESSAGE_FILE ORDERBOOK_FILE [--max-abs-price N] [--repair] [--complete] [--expect-full-agreement]
 //
 // Prints what happened and how much of it agreed with LOBSTER, plus the
 // replay hash. --repair resets the book to each row that disagrees, so
-// every message is judged from the real book. Exit codes: 0 done, 1 bad input or error, 4 with
+// every message is judged from the real book. --complete is for a message
+// file that holds every message, not only those within its levels (not
+// LOBSTER's own files): nothing is then set from the rows. Exit codes: 0 done, 1 bad input or error, 4 with
 // --expect-full-agreement when anything disagreed, was skipped or was
 // refused (fills against orders from before the file are allowed).
 
@@ -24,7 +26,7 @@ using namespace fulcrum::lobster;
 namespace {
 
 void usage() {
-    std::cerr << "usage: fulcrum_replay MESSAGE_FILE ORDERBOOK_FILE [--max-abs-price N] [--repair] [--expect-full-agreement]\n";
+    std::cerr << "usage: fulcrum_replay MESSAGE_FILE ORDERBOOK_FILE [--max-abs-price N] [--repair] [--complete] [--expect-full-agreement]\n";
 }
 
 std::string percent(std::uint64_t part, std::uint64_t whole) {
@@ -50,6 +52,8 @@ int main(int argc, char** argv) {
             config.max_abs_price = std::strtoll(argv[++i], nullptr, 10);
         } else if (arg == "--repair") {
             config.repair = true;
+        } else if (arg == "--complete") {
+            config.complete = true;
         } else if (arg == "--expect-full-agreement") {
             expect_full = true;
         } else if (message_path.empty()) {
@@ -103,7 +107,7 @@ int main(int argc, char** argv) {
     if (s.first_wrong_fill_line) std::cout << ", first wrong fill on line " << *s.first_wrong_fill_line;
     std::cout << "\n";
     std::cout << "  unverifiable        " << s.executions_unverifiable << " (anonymous orders)\n";
-    std::cout << "  after a resync      " << s.executions_after_resync << " (the named order had been trimmed)\n";
+    std::cout << "  after a resync      " << s.executions_after_resync << " (a guess at what the file left out decided the fill)\n";
     std::cout << "  not checked         no history " << s.executions_unobservable << ", contradicted "
               << s.executions_contradicted << ", stale " << s.executions_stale << ", refused "
               << s.executions_rejected << ", in message 1 " << s.executions_in_first_message << "\n";

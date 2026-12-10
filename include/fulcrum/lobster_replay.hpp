@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -46,6 +47,12 @@ struct ReplayConfig {
     // (counted), so that one disagreement doesn't carry through the rest of
     // the file. Off: the replay runs on its own book from row 1 on.
     bool repair = false;
+    // The message file holds every message, not only those within the N
+    // levels (LOBSTER's own files never do; the generated complete fixtures
+    // do). Then nothing is set from the rows: any difference beyond the
+    // visible levels shows up as a disagreeing row when its price comes
+    // into view.
+    bool complete = false;
 };
 
 struct ReplayStats {
@@ -202,9 +209,16 @@ private:
         Quantity quantity = 0;
     };
     std::unordered_map<OrderId, Trimmed> trimmed_;
-    // Every price a resync or repair has changed: near the window's edge,
-    // where the file can have left out events for orders we know.
+    // Every price a resync or repair has changed: where an unknown order
+    // can have been placed, and netted against lost cancels, out of view.
     std::set<std::pair<Side, Price>> resynced_prices_;
+    // Feed ids of known orders that rested while their price was out of
+    // view, so the file can have left out cancels of part of them. Lookups
+    // only.
+    std::unordered_set<OrderId> exposed_;
+    // Our ids of anonymous orders that rested while their price was out of
+    // view: the file may have cancelled them unseen. Lookups only.
+    std::unordered_set<OrderId> exposed_anonymous_;
     bool resynced_ = false; // this message's resync changed a price
 
     // The open sweep.
@@ -212,7 +226,9 @@ private:
         OrderId named = 0; // our id for the order the message names
         TargetKind kind = TargetKind::Known;
         std::size_t line = 0;
-        bool guessed = false; // the named order had been trimmed
+        // A trim or a take from the back had cut the named order, or the
+        // fill took an order that rested out of view: it can't be judged.
+        bool guessed = false;
     };
     struct SweepTally {
         std::uint64_t agreed = 0, unverifiable = 0, after_resync = 0, wrong = 0;
@@ -239,6 +255,9 @@ private:
     Target resolve(const Message& message) const;
     bool out_of_view(Side side, Price price) const;
     void set_view(const BookRow& row);
+    void move_view(const BookRow& row);
+    bool been_out_of_view(Side side, Price price) const;
+    void mark_exposed(Side side, std::optional<Price> before, std::optional<Price> after);
     struct DepthChange {
         Side side;
         Price price;
@@ -250,6 +269,7 @@ private:
                          std::vector<DepthChange>& out) const;
     void add_anonymous(Side side, Price price, Quantity quantity, Timestamp time, std::size_t line,
                        Quantity& added);
+    std::optional<OrderId> rest_anonymous(Side side, Price price, Quantity quantity, Timestamp time, std::size_t line);
     void trim(Side side, Price price, Quantity excess, Timestamp time, std::size_t line, Quantity& trimmed);
     Quantity take_from_back(Side side, Price price, Quantity quantity, Timestamp time, std::size_t line);
     void consume_trimmed(OrderId feed_id, Quantity quantity, bool forget);
@@ -260,7 +280,8 @@ private:
     void problem(std::size_t line);
     void check_time(Timestamp time, std::size_t line);
     void record(const Venue::Result& result, std::size_t line);
-    void release_gone(const Venue::Result& result, std::optional<OrderId> expected);
+    void release_gone(const Venue::Result& result, std::optional<OrderId> expected,
+                      const std::map<OrderId, Quantity>* named = nullptr);
     void release(OrderId internal, bool early, std::optional<Quantity> feed_remaining = std::nullopt);
     void retire_stale(const Message& message);
 
