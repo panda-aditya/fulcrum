@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     const std::int64_t start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
-    const std::string run_id = std::to_string(start_ns / 1'000'000'000);
+    const std::string run_id = new_run_id(start_ns);
     const std::string symbol = argc > 1 ? argv[1] : "SPY";
     const std::string journal_path = argc > 2 ? argv[2] : "paper-journal-" + run_id + ".jsonl";
 

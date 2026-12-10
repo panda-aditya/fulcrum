@@ -51,10 +51,16 @@ struct SmokeReport {
 // runs it against the paper endpoint.
 SmokeReport run_smoke_session(AlpacaGateway& gateway, const SmokeOptions& options);
 
-// Opens `path` for a new journal. Refuses (false, `out` untouched) if the
-// file already exists: after a failed run it is the record needed to
-// recover, so it is never overwritten.
+// Creates `path` for a new journal, atomically: refuses (false, `out`
+// untouched) if the file already exists, even if another run creates it at
+// the same moment. After a failed run it is the record needed to recover,
+// so it is never overwritten.
 bool open_new_journal(const std::string& path, std::ofstream& out);
+
+// A per-run id, "<seconds>-<8 random hex digits>", for journal names and
+// client_order_id prefixes: unique even for runs started the same second.
+// It is kept in the journal's configuration entry.
+std::string new_run_id(Timestamp now);
 
 // The largest legal Alpaca limit price at or below `price` ($0.01 steps at
 // or above $1, $0.0001 below).

@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <algorithm>
 #include <map>
 #include <nlohmann/json.hpp>
 
@@ -21,6 +22,7 @@ public:
     int open_elsewhere = 0;
     int cancel_delay = 2;
     bool reject_second_order = false;
+    bool unreadable_fill_after_cancel = false; // an SPY activity the adapter can't book
     std::vector<HttpRequest> requests;
 
     HttpResponse send(const HttpRequest& r) override {
@@ -37,7 +39,16 @@ public:
             }
             return {200, open.dump()};
         }
-        if (r.method == "GET" && r.url.rfind(trading + "/v2/account/activities/FILL", 0) == 0) return {200, "[]"};
+        if (r.method == "GET" && r.url.rfind(trading + "/v2/account/activities/FILL", 0) == 0) {
+            const bool canceled = std::any_of(orders_.begin(), orders_.end(),
+                                              [](const auto& o) { return o.second.status == "canceled"; });
+            const bool asc = r.url.find("direction=asc") != std::string::npos;
+            if (unreadable_fill_after_cancel && canceled && asc && orders_.size() == 2 &&
+                orders_.at("oid-2").status == "canceled") {
+                return {200, R"([{"id":"z1","order_id":"oid-2","symbol":"SPY","side":"buy","price":"1","qty":"0.5"}])"};
+            }
+            return {200, "[]"};
+        }
         if (r.method == "POST" && r.url == trading + "/v2/orders") {
             const json body = json::parse(r.body);
             if (reject_second_order && !orders_.empty()) return {403, R"({"message":"insufficient buying power"})"};
@@ -212,6 +223,23 @@ TEST(SmokeSession, AnExistingJournalIsNeverOverwritten) {
         EXPECT_EQ(line, "{\"seq\":0}");
     }
     std::filesystem::remove(path);
+}
+
+TEST(SmokeSession, RunIdsDifferWithinTheSameSecond) {
+    const std::string a = new_run_id(1'700'000'000'123'456'789);
+    const std::string b = new_run_id(1'700'000'000'987'654'321);
+    EXPECT_EQ(a.substr(0, 11), "1700000000-");
+    EXPECT_EQ(a.size(), 19u);
+    EXPECT_NE(a, b);
+}
+
+TEST(SmokeSession, UnbookedFillIsAFailure) {
+    FakeAlpaca broker;
+    broker.unreadable_fill_after_cancel = true;
+    AlpacaGateway gateway(config(), broker);
+    const SmokeReport report = run_smoke_session(gateway, SmokeOptions{});
+    EXPECT_FALSE(report.ok);
+    EXPECT_TRUE(report.final_state.halted);
 }
 
 TEST(SmokeSession, LegalPriceAtOrBelow) {

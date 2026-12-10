@@ -3,8 +3,9 @@
 #include "fulcrum/broker/decimal.hpp"
 #include "fulcrum/broker/journal.hpp"
 
-#include <filesystem>
+#include <cstdio>
 #include <limits>
+#include <random>
 
 namespace fulcrum::broker {
 
@@ -28,10 +29,25 @@ const char* state_name(BrokerAdapter::OrderState s) {
 } // namespace
 
 bool open_new_journal(const std::string& path, std::ofstream& out) {
-    std::error_code ec;
-    if (std::filesystem::exists(path, ec) || ec) return false;
-    out.open(path, std::ios::out);
+    // Created exclusively ("x"): if two runs race for the same path, one
+    // of them fails here instead of both writing to it.
+    std::FILE* created = nullptr;
+#ifdef _MSC_VER
+    if (fopen_s(&created, path.c_str(), "wx") != 0) created = nullptr;
+#else
+    created = std::fopen(path.c_str(), "wx");
+#endif
+    if (!created) return false;
+    std::fclose(created);
+    out.open(path, std::ios::out | std::ios::app); // the empty file this run just made
     return static_cast<bool>(out);
+}
+
+std::string new_run_id(Timestamp now) {
+    std::random_device random;
+    char suffix[9];
+    std::snprintf(suffix, sizeof suffix, "%08x", static_cast<unsigned>(random()));
+    return std::to_string(now / 1'000'000'000) + "-" + suffix;
 }
 
 Price legal_price_at_or_below(Price price) {
@@ -136,8 +152,12 @@ SmokeReport run_smoke_session(AlpacaGateway& gateway, const SmokeOptions& option
     report.steps.push_back("canceled");
     adapter.poll(next());
     report.final_state = adapter.state();
-    if (report.final_state.fills_applied != 0) {
+    if (report.final_state.fills_applied != 0 || !report.final_state.unbooked_fills.empty() ||
+        !report.final_state.unexplained_fills.empty()) {
         return fail("orders filled during the session; check the paper account");
+    }
+    if (report.final_state.halted || report.final_state.fills_behind || report.final_state.kill_switch) {
+        return fail("the session ended halted, behind on fills, or with the kill switch on");
     }
     report.steps.push_back("position " + std::to_string(report.final_state.position) + " after " +
                            std::to_string(report.final_state.fills_applied) + " fills");
