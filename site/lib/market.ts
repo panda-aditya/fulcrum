@@ -59,6 +59,13 @@ export function tapeEntry(t: Trade): TapeEntry {
   };
 }
 
+/**
+ * Simulated time a visitor's action takes. The generator moves the clock while the book plays; when it is paused
+ * (or never plays, under reduced motion) the visitor's own actions still have to move it, or their orders would
+ * all fall in one rate window and be refused. 100 ms an action keeps them well inside YOUR_LIMITS' 50 a second.
+ */
+const VISITOR_STEP = 100_000_000;
+
 export class LiveMarket {
   readonly engine: Engine;
   private gen: Generator;
@@ -124,6 +131,7 @@ export class LiveMarket {
   /** The visitor's order, as account YOU. Returns the venue's answer and the id it was sent with. */
   send(order: Omit<NewOrder, "id" | "account">): { id: number; result: Ok<VenueResult> } {
     const id = this.nextId++;
+    this.now += VISITOR_STEP;
     const r = this.engine.submit({ ...order, id, account: YOU }, this.now);
     this.messages++;
     if (r.ok) {
@@ -135,6 +143,7 @@ export class LiveMarket {
   }
 
   cancel(id: number) {
+    this.now += VISITOR_STEP;
     const r = this.engine.cancel(id, YOU, this.now);
     this.messages++;
     this.changed();
@@ -142,6 +151,7 @@ export class LiveMarket {
   }
 
   reduce(id: number, quantity: number) {
+    this.now += VISITOR_STEP;
     const r = this.engine.reduce(id, YOU, quantity, this.now);
     this.messages++;
     this.changed();
@@ -149,6 +159,7 @@ export class LiveMarket {
   }
 
   replace(id: number, price: number, quantity: number) {
+    this.now += VISITOR_STEP;
     const r = this.engine.replace(id, YOU, price, quantity, this.now);
     this.messages++;
     if (r.ok) {

@@ -1,28 +1,155 @@
 {
   "source": "README.md, Performance (Release, AMD Ryzen 9 8945HS laptop; median of 5 runs over 1,000,000 messages; each figure includes about 20 ns of timer overhead)",
-  "percentiles": ["P50", "P90", "P99", "P99.9"],
+  "percentiles": [
+    "P50",
+    "P90",
+    "P99",
+    "P99.9"
+  ],
   "compilers": {
     "msvc": {
       "label": "MSVC, Windows",
       "rows": [
-        { "workload": "book", "drives": "OrderBook adds and cancels, no matching", "throughput": "10.6M", "ns": [110, 140, 210, 531] },
-        { "workload": "engine", "drives": "MatchingEngine, GTC limit orders and cancels", "throughput": "3.7M", "ns": [230, 481, 895, 1500] },
-        { "workload": "engine-fok", "drives": "as engine, with 20% fill-or-kill", "throughput": "4.1M", "ns": [190, 441, 843, 1300] },
-        { "workload": "venue", "drives": "the full path: risk check, matching, positions", "throughput": "2.8M", "ns": [281, 791, 1400, 2700] },
-        { "workload": "venue-strict", "drives": "the venue with tight limits: 99% rejected", "throughput": "17.2M", "ns": [80, 110, 311, 943] }
-      ]
+        {
+          "workload": "book",
+          "drives": "OrderBook adds and cancels, no matching",
+          "throughput": "10.6M",
+          "ns": [
+            110,
+            140,
+            210,
+            531
+          ]
+        },
+        {
+          "workload": "engine",
+          "drives": "MatchingEngine, GTC limit orders and cancels",
+          "throughput": "3.7M",
+          "ns": [
+            230,
+            481,
+            895,
+            1500
+          ]
+        },
+        {
+          "workload": "engine-fok",
+          "drives": "as engine, with 20% fill-or-kill",
+          "throughput": "4.1M",
+          "ns": [
+            190,
+            441,
+            843,
+            1300
+          ]
+        },
+        {
+          "workload": "venue",
+          "drives": "the full path: risk check, matching, positions",
+          "throughput": "2.8M",
+          "ns": [
+            281,
+            791,
+            1400,
+            2700
+          ]
+        },
+        {
+          "workload": "venue-strict",
+          "drives": "the venue with tight limits: 99% rejected",
+          "throughput": "17.2M",
+          "ns": [
+            80,
+            110,
+            311,
+            943
+          ]
+        }
+      ],
+      "results": "after-windows-msvc.json"
     },
     "gcc": {
       "label": "GCC 15.2, Ubuntu under WSL2",
       "rows": [
-        { "workload": "book", "drives": "OrderBook adds and cancels, no matching", "throughput": "15.9M", "ns": [70, 100, 240, 411] },
-        { "workload": "engine", "drives": "MatchingEngine, GTC limit orders and cancels", "throughput": "6.2M", "ns": [131, 401, 815, 1500] },
-        { "workload": "engine-fok", "drives": "as engine, with 20% fill-or-kill", "throughput": "6.4M", "ns": [110, 341, 703, 1300] },
-        { "workload": "venue", "drives": "the full path: risk check, matching, positions", "throughput": "3.6M", "ns": [281, 671, 1500, 3800] },
-        { "workload": "venue-strict", "drives": "the venue with tight limits: 99% rejected", "throughput": "17.5M", "ns": [70, 111, 361, 903] }
-      ]
+        {
+          "workload": "book",
+          "drives": "OrderBook adds and cancels, no matching",
+          "throughput": "15.9M",
+          "ns": [
+            70,
+            100,
+            240,
+            411
+          ]
+        },
+        {
+          "workload": "engine",
+          "drives": "MatchingEngine, GTC limit orders and cancels",
+          "throughput": "6.2M",
+          "ns": [
+            131,
+            401,
+            815,
+            1500
+          ]
+        },
+        {
+          "workload": "engine-fok",
+          "drives": "as engine, with 20% fill-or-kill",
+          "throughput": "6.4M",
+          "ns": [
+            110,
+            341,
+            703,
+            1300
+          ]
+        },
+        {
+          "workload": "venue",
+          "drives": "the full path: risk check, matching, positions",
+          "throughput": "3.6M",
+          "ns": [
+            281,
+            671,
+            1500,
+            3800
+          ]
+        },
+        {
+          "workload": "venue-strict",
+          "drives": "the venue with tight limits: 99% rejected",
+          "throughput": "17.5M",
+          "ns": [
+            70,
+            111,
+            361,
+            903
+          ]
+        }
+      ],
+      "results": "wsl-gcc.json"
     }
   },
-  "fok": { "before": { "throughput": "34.7k", "p50": "159 µs" }, "after": { "throughput": "4.1M", "p50": "70 ns" } },
-  "venueSplit": { "tradesP50": "683 ns", "tradesP99": "1.6 µs", "restsP50": "271 ns" }
+  "fok": {
+    "before": {
+      "throughput": "34.7k",
+      "p50": "159 µs"
+    },
+    "after": {
+      "throughput": "4.1M",
+      "p50": "70 ns"
+    }
+  },
+  "venueSplit": {
+    "tradesP50": "683 ns",
+    "tradesP99": "1.6 µs",
+    "restsP50": "271 ns"
+  },
+  "method": {
+    "messages": 1000000,
+    "warmup": 100000,
+    "repeats": 5,
+    "timerNs": 20,
+    "cpu": "AMD Ryzen 9 8945HS"
+  }
 }

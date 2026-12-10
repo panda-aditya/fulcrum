@@ -3,7 +3,8 @@
  *
  * Loads the engine after the page has painted, builds the live market (lib/market.ts) and runs it: the
  * generator sends a few orders every frame while the book is playing. It never plays on its own when the
- * device asks for reduced motion, and it pauses while the tab is hidden.
+ * device asks for reduced motion, and it pauses while the tab is hidden or neither the book nor the matching
+ * section is on screen.
  */
 
 "use client";
@@ -50,6 +51,7 @@ export default function MarketProvider({ children }: { children: React.ReactNode
   const playing = choice ?? !reduce;
   const [speed, setSpeed] = useState(1);
   const acc = useRef(0);
+  const [onScreen, setOnScreen] = useState(true);
 
   useEffect(() => {
     let dead = false;
@@ -68,7 +70,20 @@ export default function MarketProvider({ children }: { children: React.ReactNode
   }, []);
 
   useEffect(() => {
-    if (!market || !playing) return;
+    if (!market || typeof IntersectionObserver === "undefined") return;
+    const els = ["book", "matching"].map((id) => document.getElementById(id)).filter((e): e is HTMLElement => !!e);
+    if (!els.length) return;
+    const seen = new Map<Element, boolean>();
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries) seen.set(e.target, e.isIntersecting);
+      setOnScreen([...seen.values()].some(Boolean));
+    });
+    els.forEach((e) => io.observe(e));
+    return () => io.disconnect();
+  }, [market]);
+
+  useEffect(() => {
+    if (!market || !playing || !onScreen) return;
     let raf = 0,
       last = 0;
     const frame = (t: number) => {
@@ -88,7 +103,7 @@ export default function MarketProvider({ children }: { children: React.ReactNode
     };
     raf = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(raf);
-  }, [market, playing, speed]);
+  }, [market, playing, speed, onScreen]);
 
   const setPlaying = useCallback((on: boolean) => setChoice(on), []);
   const step = useCallback(() => market?.step(1), [market]);

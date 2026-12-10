@@ -32,7 +32,7 @@ try {
 
   // a risk scenario
   await page.locator("#risk button", { hasText: "order size" }).click();
-  await page.waitForFunction(() => (document.querySelector("#risk [aria-live]")?.textContent ?? "").includes("Rejected: OrderQuantity"));
+  await page.waitForFunction(() => (document.querySelector("#risk ol")?.textContent ?? "").includes("Rejected: OrderQuantity"));
 
   // the replay ends on the pinned hash
   await page.locator("#replay button", { hasText: "Run the replay" }).click();

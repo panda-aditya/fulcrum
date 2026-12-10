@@ -2,13 +2,118 @@
   "source": "README.md, Market data replay / On real data (GCC 15, Release)",
   "date": "2012-06-21",
   "samples": [
-    { "id": "AAPL", "name": "Apple", "levels": 10, "hour": false, "messages": 400391, "strictRows": "97.0%", "strictTop": "98.5%", "strictFills": "98.9%", "repairRowsDisagreeing": 14, "repairFills": "99.5%", "notJudged": 676 },
-    { "id": "AMZN", "name": "Amazon", "levels": 10, "hour": false, "messages": 269748, "strictRows": "98.8%", "strictTop": "99.5%", "strictFills": "99.3%", "repairRowsDisagreeing": 7, "repairFills": "99.5%", "notJudged": 326 },
-    { "id": "GOOG", "name": "Alphabet", "levels": 10, "hour": false, "messages": 147916, "strictRows": "98.0%", "strictTop": "99.0%", "strictFills": "98.3%", "repairRowsDisagreeing": 2, "repairFills": "99.6%", "notJudged": 96 },
-    { "id": "INTC", "name": "Intel", "levels": 10, "hour": false, "messages": 624040, "strictRows": "2.6%", "strictTop": "39.6%", "strictFills": "82.4%", "repairRowsDisagreeing": 470, "repairFills": "95.4%", "notJudged": 2404 },
-    { "id": "MSFT", "name": "Microsoft", "levels": 10, "hour": false, "messages": 668765, "strictRows": "3.8%", "strictTop": "52.1%", "strictFills": "89.5%", "repairRowsDisagreeing": 473, "repairFills": "95.7%", "notJudged": 2485 },
-    { "id": "AAPL·50", "name": "Apple", "levels": 50, "hour": true, "messages": 91997, "strictRows": "85.3%", "strictTop": "95.4%", "strictFills": "98.3%", "repairRowsDisagreeing": 5, "repairFills": "99.8%", "notJudged": 0 },
-    { "id": "MSFT·50", "name": "Microsoft", "levels": 50, "hour": true, "messages": 141507, "strictRows": "0.6%", "strictTop": "53.7%", "strictFills": "87.9%", "repairRowsDisagreeing": 135, "repairFills": "96.1%", "notJudged": 73 },
-    { "id": "SPY·50", "name": "SPY", "levels": 50, "hour": true, "messages": 1154737, "strictRows": "0.0%", "strictTop": "20.1%", "strictFills": "65.0%", "repairRowsDisagreeing": 2002, "repairFills": "93.2%", "notJudged": 863 }
-  ]
+    {
+      "id": "AAPL",
+      "name": "Apple",
+      "levels": 10,
+      "hour": false,
+      "messages": 400391,
+      "strictRows": "97.0%",
+      "strictTop": "98.5%",
+      "strictFills": "98.9%",
+      "repairRowsDisagreeing": 14,
+      "repairFills": "99.5%",
+      "notJudged": 676
+    },
+    {
+      "id": "AMZN",
+      "name": "Amazon",
+      "levels": 10,
+      "hour": false,
+      "messages": 269748,
+      "strictRows": "98.8%",
+      "strictTop": "99.5%",
+      "strictFills": "99.3%",
+      "repairRowsDisagreeing": 7,
+      "repairFills": "99.5%",
+      "notJudged": 326
+    },
+    {
+      "id": "GOOG",
+      "name": "Alphabet",
+      "levels": 10,
+      "hour": false,
+      "messages": 147916,
+      "strictRows": "98.0%",
+      "strictTop": "99.0%",
+      "strictFills": "98.3%",
+      "repairRowsDisagreeing": 2,
+      "repairFills": "99.6%",
+      "notJudged": 96
+    },
+    {
+      "id": "INTC",
+      "name": "Intel",
+      "levels": 10,
+      "hour": false,
+      "messages": 624040,
+      "strictRows": "2.6%",
+      "strictTop": "39.6%",
+      "strictFills": "82.4%",
+      "repairRowsDisagreeing": 470,
+      "repairFills": "95.4%",
+      "notJudged": 2404
+    },
+    {
+      "id": "MSFT",
+      "name": "Microsoft",
+      "levels": 10,
+      "hour": false,
+      "messages": 668765,
+      "strictRows": "3.8%",
+      "strictTop": "52.1%",
+      "strictFills": "89.5%",
+      "repairRowsDisagreeing": 473,
+      "repairFills": "95.7%",
+      "notJudged": 2485
+    },
+    {
+      "id": "AAPL·50",
+      "name": "Apple",
+      "levels": 50,
+      "hour": true,
+      "messages": 91997,
+      "strictRows": "85.3%",
+      "strictTop": "95.4%",
+      "strictFills": "98.3%",
+      "repairRowsDisagreeing": 5,
+      "repairFills": "99.8%",
+      "notJudged": 0
+    },
+    {
+      "id": "MSFT·50",
+      "name": "Microsoft",
+      "levels": 50,
+      "hour": true,
+      "messages": 141507,
+      "strictRows": "0.6%",
+      "strictTop": "53.7%",
+      "strictFills": "87.9%",
+      "repairRowsDisagreeing": 135,
+      "repairFills": "96.1%",
+      "notJudged": 73
+    },
+    {
+      "id": "SPY·50",
+      "name": "SPY",
+      "levels": 50,
+      "hour": true,
+      "messages": 1154737,
+      "strictRows": "0.0%",
+      "strictTop": "20.1%",
+      "strictFills": "65.0%",
+      "repairRowsDisagreeing": 2002,
+      "repairFills": "93.2%",
+      "notJudged": 863
+    }
+  ],
+  "open": {
+    "tickers": [
+      "AMZN",
+      "INTC",
+      "MSFT",
+      "SPY"
+    ],
+    "seconds": "1.1"
+  }
 }

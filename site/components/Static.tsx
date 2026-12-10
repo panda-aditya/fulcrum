@@ -59,10 +59,10 @@ export function BrokerSection() {
 
 export function EvidenceSection() {
   const items: [string, string, string, string][] = [
-    [String(repo.tests), "GoogleTest cases, including fault injection, a P&L property test and a 20,000-event stress test", "tests/", `${TREE}/tests`],
+    [String(repo.tests), `GoogleTest cases, including fault injection, a P&L property test and a ${repo.stressEvents.toLocaleString("en-US")}-event stress test`, "tests/", `${TREE}/tests`],
     [String(repo.ciBuilds.length), `CI builds on every change: ${repo.ciBuilds.join(", ")}`, ".github/workflows", `${TREE}/.github/workflows`],
     ["=", "Replay and benchmark hashes match across MSVC and GCC", "bench/results", `${TREE}/bench/results`],
-    [repo.version, "Order book, matching, risk, replay, benchmarks and the broker adapter, all six phases", "release", `${REPO_URL}/releases/tag/${repo.version}`],
+    [repo.version, `Order book, matching, risk, replay, benchmarks and the broker adapter: all ${repo.phases} phases`, "release", `${REPO_URL}/releases/tag/${repo.version}`],
   ];
   return (
     <section id="evidence" className="scroll-mt-24" aria-labelledby="evidence-h">

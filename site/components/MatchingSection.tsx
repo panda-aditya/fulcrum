@@ -13,7 +13,7 @@ import { describe } from "./BookSection";
 import { useMarket, useMarketVersion } from "./MarketProvider";
 import { ACCOUNT_NAMES, YOU } from "@/lib/market";
 import { n, px } from "@/lib/format";
-import { must } from "@/lib/fulcrum";
+import { must, type Ok, type VenueResult } from "@/lib/fulcrum";
 import type { LiveMarket } from "@/lib/market";
 
 interface Example {
@@ -66,21 +66,29 @@ const EXAMPLES: Example[] = [
       const p = s.bids[0][0];
       const a = m.send({ side: "buy", type: "limit", price: p, quantity: 200 });
       const b = m.send({ side: "buy", type: "limit", price: p, quantity: 100 });
-      if (!a.result.ok || !a.result.resting || !b.result.ok || !b.result.resting) {
+      const rested = (r: typeof a.result) => r.ok && r.status === "Accepted" && r.resting > 0;
+      if (!rested(a.result) || !rested(b.result)) {
         m.cancel(a.id);
         m.cancel(b.id);
-        return ["The bid traded away before both orders could rest; try again."];
+        const refused = [a.result, b.result].find((r) => !r.ok || r.status !== "Accepted");
+        return [refused ? describe(refused, 200) : "The bid traded away before both orders could rest; try again."];
       }
       const where = () => `A ${position(m, "buy", p, a.id)}, B ${position(m, "buy", p, b.id)}`;
       const out = [`A (200) then B (100) join the bid at ${px(p)}: ${where()}.`];
-      m.reduce(a.id, 100);
-      out.push(`Cut A to 100: ${where()}. A smaller order keeps its place.`);
-      m.replace(a.id, p, 300);
-      out.push(`Raise A to 300: ${where()}. More size goes to the back.`);
-      const r = m.replace(a.id, p - 1, 300);
-      out.push(
-        r.ok && r.status === "Accepted" ? `Move A to ${px(p - 1)}: A ${position(m, "buy", p - 1, a.id)}. A new price is a new place.` : describe(r, 300),
-      );
+      // every step reports the venue's answer if it wasn't accepted, and the example stops there
+      const steps: [() => Ok<VenueResult>, () => string][] = [
+        [() => m.reduce(a.id, 100), () => `Cut A to 100: ${where()}. A smaller order keeps its place.`],
+        [() => m.replace(a.id, p, 300), () => `Raise A to 300: ${where()}. More size goes to the back.`],
+        [() => m.replace(a.id, p - 1, 300), () => `Move A to ${px(p - 1)}: A ${position(m, "buy", p - 1, a.id)}. A new price is a new place.`],
+      ];
+      for (const [act, text] of steps) {
+        const r = act();
+        if (!r.ok || r.status !== "Accepted") {
+          out.push(describe(r, 300));
+          break;
+        }
+        out.push(text());
+      }
       m.cancel(a.id);
       m.cancel(b.id);
       out.push("Then both cancelled.");

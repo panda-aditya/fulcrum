@@ -13,7 +13,7 @@ import { SectionHead } from "./Site";
 import { useMarket, useMarketVersion } from "./MarketProvider";
 import { DEPTH_LEVELS, depthColumn, depthShape } from "@/lib/pins/shapes";
 import { depthOf, type LevelView, YOU } from "@/lib/market";
-import { REASONS, n, px } from "@/lib/format";
+import { REASONS, n, parseCents, parseShares, px } from "@/lib/format";
 import type { Ok, Side, VenueResult } from "@/lib/fulcrum";
 
 type Tif = "GTC" | "IOC" | "FOK";
@@ -58,21 +58,29 @@ function Seg<T extends string>({ label, value, options, onChange }: { label: str
   );
 }
 
-function FlatLadder({ bids, asks }: { bids: LevelView[]; asks: LevelView[] }) {
+type Pick = (side: Side, price: number) => void;
+
+/** The depth without WebGL: each level a button that opens its queue. */
+function FlatLadder({ bids, asks, onPick }: { bids: LevelView[]; asks: LevelView[]; onPick: Pick }) {
   const rows = 8;
   const max = Math.max(1, ...[...bids, ...asks].slice(0).map((l) => l.orders.reduce((a, o) => a + o.quantity, 0)));
   const row = (l: LevelView | undefined, side: Side) => {
     if (!l) return <div className="h-7" />;
     const total = l.orders.reduce((a, o) => a + o.quantity, 0);
     return (
-      <div className={`relative flex h-7 items-center justify-between px-3 font-data text-[13px] ${side === "sell" ? "flex-row-reverse" : ""}`}>
+      <button
+        type="button"
+        onClick={() => onPick(side, l.price)}
+        aria-label={`${side === "buy" ? "Bid" : "Ask"} ${px(l.price)}, ${n(total)} shares: show the queue`}
+        className={`relative flex h-7 w-full items-center justify-between px-3 font-data text-[13px] hover:text-accent ${side === "sell" ? "flex-row-reverse" : ""}`}
+      >
         <span
           className={`absolute top-1 bottom-1 ${side === "buy" ? "right-0 bg-ink/15" : "left-0 bg-[#7d93a8]/25"}`}
           style={{ width: `${(total / max) * 100}%` }}
         />
         <span className="relative">{n(total)}</span>
         <span className="relative">{px(l.price)}</span>
-      </div>
+      </button>
     );
   };
   return (
@@ -86,6 +94,34 @@ function FlatLadder({ bids, asks }: { bids: LevelView[]; asks: LevelView[] }) {
         {Array.from({ length: rows }, (_, k) => <div key={k}>{row(asks[k], "sell")}</div>)}
       </div>
     </div>
+  );
+}
+
+/** The depth as a table for screen readers, present whether or not the 3D view is showing. */
+function DepthTable({ bids, asks }: { bids: LevelView[]; asks: LevelView[] }) {
+  const rows = [...[...bids].reverse().map((l) => ["Bid", l] as const), ...asks.map((l) => ["Ask", l] as const)].filter(([, l]) => l.orders.length);
+  return (
+    <table className="sr-only">
+      <caption>Live depth, best prices in the middle</caption>
+      <thead>
+        <tr>
+          <th scope="col">Side</th>
+          <th scope="col">Price</th>
+          <th scope="col">Orders</th>
+          <th scope="col">Shares</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(([side, l]) => (
+          <tr key={`${side}${l.price}`}>
+            <td>{side}</td>
+            <td>{px(l.price)}</td>
+            <td>{l.orders.length}</td>
+            <td>{n(l.orders.reduce((a, o) => a + o.quantity, 0))}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
 
@@ -116,17 +152,19 @@ export default function BookSection() {
 
   function send() {
     if (!market) return;
-    const q = Number(qty);
-    const p = Math.round(Number(price || pricePlaceholder) * 100);
+    const q = parseShares(qty);
+    const p = type === "Market" ? undefined : parseCents(price || pricePlaceholder);
+    if (q === null) return setResult("Quantity is a whole number of shares, like 300.");
+    if (p === null) return setResult("Prices are dollars and whole cents, like 100.05.");
     const { id, result: r } = market.send({
       side: side === "Buy" ? "buy" : "sell",
       type: type === "Limit" ? "limit" : "market",
-      price: p,
+      ...(p === undefined ? {} : { price: p }),
       quantity: q,
       tif,
     });
     setResult(describe(r, q));
-    if (r.ok && r.resting > 0) setMine((m) => [...m, { id, side: side === "Buy" ? "buy" : "sell", price: p }]);
+    if (r.ok && r.resting > 0 && p !== undefined) setMine((m) => [...m, { id, side: side === "Buy" ? "buy" : "sell", price: p }]);
   }
 
   const resting = market
@@ -145,7 +183,9 @@ export default function BookSection() {
       <div id="book-h">
         <SectionHead n="01" title="The book">
           A live limit order book: one Fulcrum venue running in this page, fed by the repository&apos;s seeded order
-          generator (three accounts sending orders at random prices around $100.00). Each pin is one resting order:
+          generator (three accounts sending orders at random prices around $100.00; the same seed gives the same stream
+          every visit, though not the same as a native build, whose standard library draws the random numbers
+          differently). Each pin is one resting order:
           columns are prices a cent apart, bids left and asks right, and each queue runs from its front, nearest you, to the back.
           Your orders glow; a level that just traded flashes. Send your own below.
         </SectionHead>
@@ -173,7 +213,7 @@ export default function BookSection() {
               shape={shape}
               name="Live depth"
               height="clamp(340px, 44vh, 500px)"
-              fallback={<FlatLadder bids={depth.bids} asks={depth.asks} />}
+              fallback={<FlatLadder bids={depth.bids} asks={depth.asks} onPick={(s, p) => setPicked({ side: s, price: p })} />}
               onPick={(i) => {
                 const c = depthColumn(i);
                 const l = c && (c.side === "buy" ? depth.bids : depth.asks)[c.k];
@@ -183,7 +223,29 @@ export default function BookSection() {
           ) : (
             <div className="grid h-[340px] place-items-center text-sm text-muted">Loading the engine…</div>
           )}
-          <p className="px-2 pb-3 text-xs text-muted">Click a level to list its queue in priority order.</p>
+          {market && <DepthTable bids={depth.bids} asks={depth.asks} />}
+          <div className="flex flex-wrap items-center gap-3 px-2 pb-3 text-xs text-muted">
+            <span>Click a level to list its queue in priority order, or pick one:</span>
+            <select
+              className="field-input w-auto py-1 text-xs"
+              aria-label="Show the queue at a price level"
+              value={picked ? `${picked.side}:${picked.price}` : ""}
+              disabled={!market}
+              onChange={(e) => {
+                const [s, p] = e.target.value.split(":");
+                setPicked(s ? { side: s as Side, price: Number(p) } : null);
+              }}
+            >
+              <option value="">Price level…</option>
+              {[...[...depth.bids].reverse().map((l) => ["buy", l] as const), ...depth.asks.map((l) => ["sell", l] as const)]
+                .filter(([, l]) => l.orders.length)
+                .map(([s, l]) => (
+                  <option key={`${s}:${l.price}`} value={`${s}:${l.price}`}>
+                    {s === "buy" ? "Bid" : "Ask"} {px(l.price)} · {l.orders.length} orders
+                  </option>
+                ))}
+            </select>
+          </div>
         </div>
         {queue && queue.ok && picked && (
           <div className="border-t border-border px-4 py-3">

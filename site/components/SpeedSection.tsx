@@ -12,8 +12,8 @@ import PinChart from "./PinChart";
 import { SectionHead, TREE } from "./Site";
 import { useMarket } from "./MarketProvider";
 import { latencyShape } from "@/lib/pins/shapes";
-import { ns } from "@/lib/format";
-import { must } from "@/lib/fulcrum";
+import { n, ns } from "@/lib/format";
+import { type Engine, type Generator, must } from "@/lib/fulcrum";
 import latency from "@/data/latency.json";
 
 type Compiler = keyof typeof latency.compilers;
@@ -29,6 +29,17 @@ export default function SpeedSection() {
     if (!F) return;
     const e = new F.Engine();
     const g = new F.Generator();
+    try {
+      setBrowser(timeWith(e, g));
+    } catch (err) {
+      setBrowser(`couldn't time it: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      e.delete();
+      g.delete();
+    }
+  }
+
+  function timeWith(e: Engine, g: Generator): string {
     must(e.init({ referenceSeed: 10000, maxAbsPrice: 1_000_000 }));
     const wide = { maxOrderQuantity: 1e6, maxOrderNotional: 1e12, maxLong: 1e8, maxShort: 1e8, priceBandTicks: 1000, maxOrdersPerWindow: 1e6, rateWindow: 1, maxLoss: 1e12 };
     for (const a of [1, 2, 3]) must(e.registerAccount(a, wide));
@@ -40,18 +51,17 @@ export default function SpeedSection() {
       else e.cancel(ev.id, ev.account, ev.time);
     }
     const ms = performance.now() - t0;
-    e.delete();
-    g.delete();
-    setBrowser(`${Math.round(events.length / (ms / 1000)).toLocaleString("en-US")} venue calls a second (${events.length.toLocaleString("en-US")} in ${ms.toFixed(0)} ms)`);
+    return `${Math.round(events.length / (ms / 1000)).toLocaleString("en-US")} venue calls a second (${events.length.toLocaleString("en-US")} in ${ms.toFixed(0)} ms)`;
   }
 
   return (
     <section id="speed" className="scroll-mt-24" aria-labelledby="speed-h">
       <div id="speed-h">
         <SectionHead n="05" title="Speed">
-          Every call into the book, the engine or the venue, timed on one thread over 1,000,000 seeded messages after
-          100,000 of warmup; each figure is the median of 5 runs. These are service times inside the process, not
-          wire-to-wire, and each includes about 20 ns of timer overhead. Native builds on an AMD Ryzen 9 8945HS laptop.
+          Every call into the book, the engine or the venue, timed on one thread over {n(latency.method.messages)} seeded
+          messages after {n(latency.method.warmup)} of warmup; each figure is the median of {latency.method.repeats} runs.
+          These are service times inside the process, not wire-to-wire, and each includes about {latency.method.timerNs} ns
+          of timer overhead. Native builds on an {latency.method.cpu} laptop.
         </SectionHead>
       </div>
       <div className="panel mt-6">

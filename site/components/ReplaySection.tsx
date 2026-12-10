@@ -47,13 +47,16 @@ export default function ReplaySection() {
   const runRef = useRef<ReplayRun | null>(null);
   const raf = useRef(0);
 
-  useEffect(
-    () => () => {
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
       cancelAnimationFrame(raf.current);
       runRef.current?.delete();
-    },
-    [],
-  );
+      runRef.current = null;
+    };
+  }, []);
 
   async function start() {
     if (!F) return;
@@ -73,6 +76,7 @@ export default function ReplaySection() {
           }),
         ),
       );
+      if (!alive.current) return; // the section went away while the files loaded
       setTotal(m.split("\n").filter((l) => l.trim()).length);
       const run = new F.ReplayRun();
       runRef.current = run;
@@ -228,8 +232,8 @@ export default function ReplaySection() {
         </li>
         <li className="panel p-4">
           <b className="block font-medium text-ink">The open</b>
-          On four of the five full days the first problem comes within 1.1 seconds of 9:30, while pre-open orders are
-          still being released.
+          For {samples.open.tickers.slice(0, -1).join(", ")} and {samples.open.tickers.at(-1)} the first problem comes
+          within {samples.open.seconds} seconds of 9:30, while pre-open orders are still being released.
         </li>
       </ul>
     </section>

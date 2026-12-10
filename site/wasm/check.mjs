@@ -153,4 +153,39 @@ check('generator: this build\'s seeded stream is pinned', () => {
   g.delete(); e.delete();
 });
 
+check('wrong types are errors, never JavaScript exceptions', () => {
+  const e = new F.Engine();
+  const bad = [
+    () => e.init({ referenceSeed: 10000, maxAbsPrice: 1e6, selfTradePolicy: 7 }),
+    () => e.init('not an object'),
+  ];
+  for (const call of bad) {
+    const r = call();
+    assert.equal(r.ok, false);
+    assert.equal(typeof r.message, 'string');
+  }
+  assert.equal(e.init({ referenceSeed: 10000, maxAbsPrice: 1e6 }).ok, true);
+  const wide = { maxOrderQuantity: 1e6, maxOrderNotional: 1e12, maxLong: 1e6, maxShort: 1e6, priceBandTicks: 1000, maxOrdersPerWindow: 1e6, rateWindow: 1, maxLoss: 1e12 };
+  assert.equal(e.registerAccount(1, wide).ok, true);
+  const more = [
+    () => e.submit({ id: 1, account: 1, side: 1, type: 'limit', price: 10000, quantity: 1 }, 0),
+    () => e.submit({ id: 1, account: 1, side: 'buy', type: null, price: 10000, quantity: 1 }, 0),
+    () => e.submit({ id: 1, account: 1, side: 'buy', type: 'limit', price: 10000, quantity: 1, tif: 3 }, 0),
+    () => e.queue(1, 10000),
+    () => e.kill(1, 'yes'),
+    () => e.killAll(1),
+    () => F.replay(1, 2, {}),
+    () => new F.ReplayRun().init(null, '', {}),
+  ];
+  for (const call of more) {
+    const r = call();
+    assert.equal(r.ok, false);
+  }
+  const g = new F.Generator();
+  assert.equal(g.init({ mid: 10000, band: 20, minQuantity: 1, maxQuantity: 400, meanInterarrival: '0.001', cancelProbability: 0.3, seed: 1, accounts: 3 }).ok, false);
+  // still usable afterwards
+  assert.equal(e.submit({ id: 1, account: 1, side: 'buy', type: 'limit', price: 10000, quantity: 1 }, 0).status, 'Accepted');
+  g.delete(); e.delete();
+});
+
 console.log(`\n${passed} checks passed`);

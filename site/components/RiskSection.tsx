@@ -13,7 +13,7 @@ import { useMemo, useState } from "react";
 import { SectionHead } from "./Site";
 import { describe } from "./BookSection";
 import { useMarket } from "./MarketProvider";
-import { type FulcrumModule, type Limits, type NewOrder, must } from "@/lib/fulcrum";
+import { type Engine, type FulcrumModule, type Limits, type NewOrder, must } from "@/lib/fulcrum";
 import { money, n, px, signed } from "@/lib/format";
 
 const MM = 1,
@@ -56,6 +56,14 @@ interface Outcome {
 /** Builds the venue from scratch and replays every action under `s`. */
 function run(F: FulcrumModule, s: Settings, actions: Action[]) {
   const e = new F.Engine();
+  try {
+    return scenario(e, s, actions);
+  } finally {
+    e.delete();
+  }
+}
+
+function scenario(e: Engine, s: Settings, actions: Action[]) {
   must(e.init({ referenceSeed: 10000, maxAbsPrice: 1_000_000, selfTradePolicy: s.policy }));
   must(e.registerAccount(MM, WIDE));
   must(e.registerAccount(FUND, WIDE));
@@ -120,8 +128,15 @@ function run(F: FulcrumModule, s: Settings, actions: Action[]) {
   }
   const acc = must(e.account(YOU));
   const state = must(e.state(1));
-  e.delete();
   return { outcomes, acc, last: state.lastTrade };
+}
+
+/** "3 steps; 1 rejected: PositionLimit" */
+function summarize(outcomes: Outcome[]): string {
+  const lines = outcomes.flatMap((o) => o.lines);
+  const reasons = [...new Set(lines.flatMap((l) => /Rejected: (\w+)/.exec(l)?.[1] ?? []))];
+  const rejected = lines.filter((l) => /Rejected: /.test(l)).length;
+  return `${lines.length} ${lines.length === 1 ? "answer" : "answers"}; ${rejected ? `${rejected} rejected: ${reasons.join(", ")}` : "none rejected"}.`;
 }
 
 interface Preset {
@@ -185,7 +200,14 @@ export default function RiskSection() {
   const { F } = useMarket();
   const [s, setS] = useState<Settings>(DEFAULTS);
   const [actions, setActions] = useState<Action[]>([]);
-  const result = useMemo(() => (F ? run(F, s, actions) : null), [F, s, actions]);
+  const [result, failure] = useMemo(() => {
+    if (!F) return [null, null] as const;
+    try {
+      return [run(F, s, actions), null] as const;
+    } catch (e) {
+      return [null, e instanceof Error ? e.message : String(e)] as const;
+    }
+  }, [F, s, actions]);
   // the switch shows the venue's state, which the loss limit can also turn on
   const killOn = result?.acc.killed ?? false;
   const set = (k: keyof Settings) => (v: number | string) => setS((x) => ({ ...x, [k]: v }));
@@ -250,8 +272,14 @@ export default function RiskSection() {
             Start over
           </button>
         </div>
-        <div className="border-t border-border" aria-live="polite">
-          {result && result.outcomes.length ? (
+        {/* one line for screen readers, not the whole list: moving a slider rebuilds the list on every step */}
+        <p className="sr-only" aria-live="polite">
+          {failure ? `Error: ${failure}` : result && result.outcomes.length ? summarize(result.outcomes) : ""}
+        </p>
+        <div className="border-t border-border">
+          {failure ? (
+            <p className="px-4 py-4 text-sm text-accent">The scenario stopped with an error: {failure}</p>
+          ) : result && result.outcomes.length ? (
             <ol className="rows">
               {result.outcomes.map((o, k) => (
                 <li key={k} className="grid gap-1 px-4 py-3 sm:grid-cols-[14em_1fr]">

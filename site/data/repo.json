@@ -1,8 +1,14 @@
 {
   "source": "README.md, Status and Test; bench/results",
   "tests": 375,
-  "ciBuilds": ["GCC", "GCC with ASan + UBSan", "MSVC"],
+  "ciBuilds": [
+    "GCC",
+    "GCC with ASan + UBSan",
+    "MSVC"
+  ],
   "version": "v1.0.0",
   "windowedHash": "0x226924e5571d68c1",
-  "completeHash": "0x59665b4750cc5f43"
+  "completeHash": "0x59665b4750cc5f43",
+  "stressEvents": 20000,
+  "phases": "six"
 }

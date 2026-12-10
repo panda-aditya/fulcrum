@@ -53,6 +53,25 @@ std::uint64_t to_u64(const val& v, const char* what) {
     return static_cast<std::uint64_t>(x);
 }
 
+// Checked conversions: embind's own as<>() throws a JavaScript exception on a wrong type, which would escape the
+// {ok:false} contract, so every value from JavaScript is type-checked here first.
+std::string to_string(const val& v, const char* what) {
+    if (!v.isString()) throw std::invalid_argument(std::string(what) + " must be a string");
+    return v.as<std::string>();
+}
+
+double to_double(const val& v, const char* what) {
+    if (!v.isNumber()) throw std::invalid_argument(std::string(what) + " must be a number");
+    const double d = v.as<double>();
+    if (!std::isfinite(d)) throw std::invalid_argument(std::string(what) + " must be finite");
+    return d;
+}
+
+bool to_bool(const val& v, const char* what) {
+    if (v.typeOf().as<std::string>() != "boolean") throw std::invalid_argument(std::string(what) + " must be true or false");
+    return v.as<bool>();
+}
+
 bool is_object(const val& v) { return !v.isNull() && v.typeOf().as<std::string>() == "object"; }
 
 val field(const val& object, const char* name) {
@@ -93,7 +112,7 @@ val guarded(F&& f) {
 }
 
 Side parse_side(const val& v) {
-    const std::string s = v.as<std::string>();
+    const std::string s = to_string(v, "side");
     if (s == "buy") return Side::Buy;
     if (s == "sell") return Side::Sell;
     throw std::invalid_argument("side must be \"buy\" or \"sell\"");
@@ -158,7 +177,7 @@ public:
             c.reference_seed = to_i64(field(config, "referenceSeed"), "referenceSeed");
             c.max_abs_price = to_i64(field(config, "maxAbsPrice"), "maxAbsPrice");
             const val policy = field(config, "selfTradePolicy");
-            if (!policy.isUndefined() && policy.as<std::string>() == "CancelAggressor") {
+            if (!policy.isUndefined() && to_string(policy, "selfTradePolicy") == "CancelAggressor") {
                 c.self_trade_policy = SelfTradePolicy::CancelAggressor;
             }
             const val symbol = field(config, "symbol");
@@ -192,7 +211,7 @@ public:
             o.id = to_u64(field(order, "id"), "id");
             o.account = account_id(field(order, "account"));
             o.side = parse_side(field(order, "side"));
-            const std::string type = field(order, "type").as<std::string>();
+            const std::string type = to_string(field(order, "type"), "type");
             if (type == "limit") {
                 o.type = OrderType::Limit;
             } else if (type == "market") {
@@ -203,7 +222,7 @@ public:
             o.price = o.type == OrderType::Limit ? to_i64(field(order, "price"), "price") : 0;
             o.quantity = to_u64(field(order, "quantity"), "quantity");
             const val tif = field(order, "tif");
-            const std::string t = tif.isUndefined() ? "GTC" : tif.as<std::string>();
+            const std::string t = tif.isUndefined() ? "GTC" : to_string(tif, "tif");
             if (t == "GTC") {
                 o.time_in_force = TimeInForce::GTC;
             } else if (t == "IOC") {
@@ -237,8 +256,9 @@ public:
         });
     }
 
-    val kill(val account, bool engage) {
+    val kill(val account, val engage_value) {
         return guarded([&] {
+            const bool engage = to_bool(engage_value, "engage");
             val o = val::object();
             if (engage) {
                 o.set("cancelled", array(venue().engage_kill_switch(account_id(account)), [](OrderId id) { return num(id); }));
@@ -250,8 +270,9 @@ public:
         });
     }
 
-    val kill_all(bool engage) {
+    val kill_all(val engage_value) {
         return guarded([&] {
+            const bool engage = to_bool(engage_value, "engage");
             val o = val::object();
             if (engage) {
                 o.set("cancelled", array(venue().engage_global_kill_switch(), [](OrderId id) { return num(id); }));
@@ -366,8 +387,8 @@ public:
             c.price_band = to_i64(field(config, "band"), "band");
             c.min_quantity = to_u64(field(config, "minQuantity"), "minQuantity");
             c.max_quantity = to_u64(field(config, "maxQuantity"), "maxQuantity");
-            c.mean_interarrival_seconds = field(config, "meanInterarrival").as<double>();
-            c.cancel_probability = field(config, "cancelProbability").as<double>();
+            c.mean_interarrival_seconds = to_double(field(config, "meanInterarrival"), "meanInterarrival");
+            c.cancel_probability = to_double(field(config, "cancelProbability"), "cancelProbability");
             c.random_seed = to_u64(field(config, "seed"), "seed");
             const std::int64_t accounts = to_i64(field(config, "accounts"), "accounts");
             if (c.price_band < 0 || c.min_quantity == 0 || c.min_quantity > c.max_quantity ||
@@ -453,10 +474,10 @@ val report_val(std::uint64_t hash, std::size_t levels, const lobster::ReplayStat
 }
 
 // The whole file pair in one call: lobster::replay itself.
-val replay(std::string messages, std::string orderbook, val config) {
+val replay(val messages, val orderbook, val config) {
     return guarded([&] {
-        std::istringstream m(std::move(messages));
-        std::istringstream b(std::move(orderbook));
+        std::istringstream m(to_string(messages, "messages"));
+        std::istringstream b(to_string(orderbook, "orderbook"));
         const lobster::ReplayReport r = lobster::replay(m, b, replay_config(config));
         return report_val(r.hash, r.levels, r.stats);
     });
@@ -467,10 +488,10 @@ val replay(std::string messages, std::string orderbook, val config) {
 // initialises, each later pair is applied, and finish() runs once.
 class ReplayRun {
 public:
-    val init(std::string messages, std::string orderbook, val config) {
+    val init(val messages, val orderbook, val config) {
         return guarded([&] {
-            messages_ = std::make_unique<std::istringstream>(std::move(messages));
-            orderbook_ = std::make_unique<std::istringstream>(std::move(orderbook));
+            messages_ = std::make_unique<std::istringstream>(to_string(messages, "messages"));
+            orderbook_ = std::make_unique<std::istringstream>(to_string(orderbook, "orderbook"));
             message_reader_ = std::make_unique<lobster::MessageReader>(*messages_);
             book_reader_ = std::make_unique<lobster::BookReader>(*orderbook_);
             replayer_ = std::make_unique<lobster::Replayer>(replay_config(config));

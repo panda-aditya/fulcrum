@@ -16,6 +16,24 @@ export function px(ticks: number | null | undefined): string {
   return `${sign}${Math.floor(a / 100)}.${String(a % 100).padStart(2, "0")}`;
 }
 
+/**
+ * "100.05" -> 10005 ticks, built from the digits so no floating point is involved; null for anything that isn't
+ * dollars and at most two decimal places (sub-cent prices are refused, not rounded).
+ */
+export function parseCents(text: string): number | null {
+  const m = /^\s*(\d{1,7})(?:\.(\d{1,2}))?\s*$/.exec(text);
+  if (!m) return null;
+  return Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0"));
+}
+
+/** "300" -> 300; null for anything but a positive whole number of shares up to a billion */
+export function parseShares(text: string): number | null {
+  const m = /^\s*(\d{1,10})\s*$/.exec(text);
+  if (!m) return null;
+  const q = Number(m[1]);
+  return q > 0 && q <= 1_000_000_000 ? q : null;
+}
+
 export const n = (x: number) => x.toLocaleString("en-US");
 
 export const signed = (x: number) => (x > 0 ? `+${n(x)}` : n(x));
