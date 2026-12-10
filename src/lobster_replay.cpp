@@ -1,6 +1,7 @@
 #include "fulcrum/lobster_replay.hpp"
 
 #include "fulcrum/checked_math.hpp"
+#include "lobster_gone.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -62,6 +63,30 @@ void add_volume(Quantity& total, Quantity size, std::size_t line) {
 }
 
 } // namespace
+
+namespace detail {
+
+std::vector<Gone> orders_gone(const Venue::Result& result, std::optional<OrderId> expected,
+                              const std::function<bool(OrderId)>& named_all) {
+    std::vector<Gone> gone;
+    // Cancels first: an order the feed expected to trade may also have been
+    // cancelled in the same message, and then it left early.
+    for (const auto& c : result.self_trade_cancelled) gone.push_back({c.order_id, true, c.quantity});
+    for (OrderId id : result.kill_cancelled) gone.push_back({id, true, std::nullopt});
+    // Then fills. An order another fill removed had exactly what was filled
+    // from it, and the feed still thinks that rests, unless the messages of
+    // the same sweep named at least what the sweep filled from it.
+    std::map<OrderId, Quantity> filled;
+    for (const Trade& t : result.trades) {
+        filled[t.aggressor_order_id == t.buy_order_id ? t.sell_order_id : t.buy_order_id] += t.quantity;
+    }
+    for (const auto& [resting, quantity] : filled) {
+        gone.push_back({resting, resting != expected && !named_all(resting), quantity});
+    }
+    return gone;
+}
+
+} // namespace detail
 
 bool fully_agreed(const ReplayStats& s) {
     return s.rows_agreed == s.rows_scored && s.executions_in_first_message == 0 && s.executions_wrong == 0 &&
@@ -188,26 +213,13 @@ void Replayer::release(OrderId internal, bool early, std::optional<Quantity> fee
 // fill, a kill switch or self-trade prevention. Only `expected` left because
 // the feed said so.
 void Replayer::release_gone(const Venue::Result& result, std::optional<OrderId> expected, const Sweep* sweep) {
-    // Cancels first: an order the feed expected to trade may also have been
-    // cancelled in the same message, and then it left early.
-    for (const auto& c : result.self_trade_cancelled) release(c.order_id, true, c.quantity);
-    for (OrderId id : result.kill_cancelled) release(id, true);
-    // Then fills. An order another fill removed had exactly what was filled
-    // from it, and the feed still thinks that rests, unless the messages of
-    // the same sweep named at least what the sweep filled from it.
-    std::map<OrderId, Quantity> filled;
-    for (const Trade& t : result.trades) {
-        filled[t.aggressor_order_id == t.buy_order_id ? t.sell_order_id : t.buy_order_id] += t.quantity;
-    }
-    for (const auto& [resting, quantity] : filled) {
-        bool named_all = false;
-        if (sweep != nullptr) {
-            const auto n = sweep->named.find(resting);
-            const auto f = sweep->filled.find(resting);
-            named_all = n != sweep->named.end() && f != sweep->filled.end() && f->second <= n->second;
-        }
-        release(resting, resting != expected && !named_all, quantity);
-    }
+    const auto named_all = [sweep](OrderId resting) {
+        if (sweep == nullptr) return false;
+        const auto n = sweep->named.find(resting);
+        const auto f = sweep->filled.find(resting);
+        return n != sweep->named.end() && f != sweep->filled.end() && f->second <= n->second;
+    };
+    for (const detail::Gone& g : detail::orders_gone(result, expected, named_all)) release(g.id, g.early, g.quantity);
 }
 
 // A stale event: the feed is still using an order we removed early. Retire
