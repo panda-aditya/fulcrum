@@ -205,16 +205,24 @@ void Journal::append(json entry) {
     entries_.push_back(std::move(line));
 }
 
-std::vector<json> Journal::load(std::istream& in) {
+std::vector<json> Journal::load(std::istream& in, bool* torn_tail) {
+    if (torn_tail) *torn_tail = false;
     std::vector<json> entries;
     std::string line;
     while (std::getline(in, line)) {
+        // getline stops at end of input without a newline only on the last
+        // line: one the crash cut off part-way through writing.
+        const bool unterminated = in.eof();
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         json j;
         try {
             j = json::parse(line);
         } catch (const json::exception& e) {
+            if (unterminated) { // a torn last write: keep everything before it
+                if (torn_tail) *torn_tail = true;
+                break;
+            }
             throw std::invalid_argument("journal: line " + std::to_string(entries.size() + 1) + ": " + e.what());
         }
         if (!j.is_object() || !j.contains("seq") || !j.at("seq").is_number_unsigned() ||

@@ -37,6 +37,7 @@ public:
     std::int64_t extra_position = 0;   // position the broker holds from outside the adapter
     std::size_t extra_open_orders = 0;
     std::string hidden_open_order;                // left out of the baseline's open orders
+    std::string baseline_id_suffix;               // added to broker ids in the baseline's open orders
     std::function<void()> before_baseline;        // runs once, at the next baseline
     std::vector<std::string> log;
 
@@ -95,6 +96,7 @@ public:
         }
         if (mode == SubmitMode::Reject) return SubmitResponse{Outcome::Rejected, "", "insufficient buying power"};
         if (mode == SubmitMode::LoseRequest) return SubmitResponse{Outcome::Ambiguous, "", ""};
+        if (orders.count(intent.client_order_id) != 0) return SubmitResponse{Outcome::Ambiguous, "", ""}; // duplicate id
         const std::string broker_id = "b" + std::to_string(++next_order_);
         Order o;
         o.report = OrderReport{broker_id,       intent.client_order_id, intent.symbol, intent.side,
@@ -161,6 +163,7 @@ public:
         for (const auto& [id, o] : orders) {
             if (o.report.symbol == sym && !is_terminal(o.report.status) && id != hidden_open_order) {
                 b.open_orders.push_back(o.report);
+                b.open_orders.back().broker_order_id += baseline_id_suffix;
             }
         }
         return b;

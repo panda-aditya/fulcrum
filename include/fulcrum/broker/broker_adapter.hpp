@@ -60,9 +60,12 @@ const char* to_string(Refusal refusal);
 // moment it is sent until the broker says it can no longer fill and every
 // fill it reported has been booked:
 //   - a submit with no answer stays reserved (state Unknown) until a
-//     lookup by client_order_id finds it, or still finds nothing
-//     unknown_grace after it was sent; no new order passes risk, and no
-//     queued replacement is sent, while one is unsettled;
+//     lookup by client_order_id finds it, or the broker settles it: once
+//     unknown_grace has passed with nothing found, the same order is sent
+//     again under the same client_order_id, which the broker accepts at
+//     most once (accepted: live now; refused: never there). No new order
+//     passes risk, and no queued replacement is sent, while one is
+//     unsettled or the fill feed could not be read;
 //   - a terminal status (filled, canceled, expired) releases only what the
 //     broker says did not fill; fills it reports but that have not arrived
 //     yet stay reserved;
@@ -164,7 +167,9 @@ public:
         std::size_t unexplained_acknowledged = 0;
         std::optional<Timestamp> last_timestamp;
         std::uint64_t fills_applied = 0;
-        bool fills_deferred = false;
+        bool fills_behind = false;
+        bool ever_started = false;
+        std::size_t mismatched_reports = 0;
 
         bool operator==(const State&) const = default;
     };
@@ -179,15 +184,17 @@ public:
     // Fresh start: asks the broker for the symbol's position and open
     // orders. Orders are enabled only if it is flat with none open; the
     // fill feed is read from the broker's newest fill onwards. Returns
-    // whether orders are now enabled.
+    // whether orders are now enabled. Refused once the adapter has ever
+    // started (a restored one included): use reconcile().
     bool start(Timestamp now);
 
     // After rebuilding from a journal: settles unanswered submits, reads
     // every fill and every working order's status, then enables orders only
     // if all of that succeeded, the fill feed has caught up with the
     // broker's newest fill, and the broker's position and open orders (by
-    // client_order_id, side, quantity and filled quantity) match the
-    // adapter's. Can be retried.
+    // client_order_id, broker id, side, quantity and filled quantity)
+    // match the adapter's. Nothing is sent, cancels included, until then.
+    // Can be retried.
     bool reconcile(Timestamp now);
 
     // Disables orders until reconcile() succeeds. restore() calls it after
@@ -252,7 +259,9 @@ private:
     std::vector<Fill> unexplained_fills_;
     std::size_t unexplained_acknowledged_ = 0;
     std::vector<Fill> unbooked_fills_;
-    bool fills_deferred_ = false; // a fill waits for an unsettled submit
+    bool fills_behind_ = false; // a fill waits for an unsettled submit, or the last read failed
+    bool ever_started_ = false; // start() can't be used again: reconcile()
+    std::size_t mismatched_reports_ = 0; // order reports that didn't match the order
     std::optional<Timestamp> last_timestamp_;
     std::uint64_t fills_applied_ = 0;
     bool started_ = false;
@@ -286,7 +295,7 @@ private:
     void finish_orders();
     void check_loss_limit();
     void engage_kill_switch_internal();
-    void apply_report(TrackedOrder& order, const OrderReport& report);
+    bool apply_report(TrackedOrder& order, const OrderReport& report); // false if it isn't this order
     bool sync(); // true if every read succeeded and nothing is unsettled
 };
 

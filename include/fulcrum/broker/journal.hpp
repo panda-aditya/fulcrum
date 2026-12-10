@@ -46,9 +46,13 @@ public:
     void append(nlohmann::json entry);
     const std::vector<nlohmann::json>& entries() const { return entries_; }
 
-    // Reads a journal written by append(). Throws std::invalid_argument for
-    // a malformed line or a sequence number out of order.
-    static std::vector<nlohmann::json> load(std::istream& in);
+    // Reads a journal written by append(). A last line with no newline that
+    // doesn't parse is a write the crash cut off: it is left out (it was
+    // never acted on, since append() writes before the call it records) and
+    // *torn_tail is set. The file itself is not changed. Throws
+    // std::invalid_argument for any other malformed line or a sequence
+    // number out of order.
+    static std::vector<nlohmann::json> load(std::istream& in, bool* torn_tail = nullptr);
 
 private:
     std::ostream* sink_;

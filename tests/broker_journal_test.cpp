@@ -409,5 +409,100 @@ TEST(BrokerJournal, ReplayUnderOtherLimitsIsRefused) {
     EXPECT_THROW(replay_inputs(journal.entries(), other, gateway), ReplayMismatch);
 }
 
+// ------------------------------------------------------- review-3 fixes
+
+TEST(BrokerJournal, TornLastWriteIsLeftOutAndTheSubmitStaysReserved) {
+    FakeBroker broker;
+    std::ostringstream text;
+    Journal journal(&text);
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 100, TimeInForce::GTC, t += 10).status, Status::Sent);
+
+    // The process died half-way through writing the submit's answer.
+    std::string file = text.str();
+    const std::size_t last = file.rfind('\n', file.size() - 2);
+    file = file.substr(0, last + 1) + file.substr(last + 1, 20);
+    bool torn = false;
+    std::istringstream in(file);
+    const auto entries = Journal::load(in, &torn);
+    EXPECT_TRUE(torn);
+    ASSERT_EQ(entries.back().at("kind"), "call");
+    ASSERT_EQ(entries.back().at("op"), "submit");
+
+    ReplayGateway gateway(entries, &broker);
+    BrokerAdapter restored(config(), gateway);
+    restore(entries, restored, gateway);
+    EXPECT_EQ(restored.find(1)->state, BrokerAdapter::OrderState::Unknown);
+    EXPECT_EQ(restored.state().open_buy, 100u);
+
+    // Damage anywhere else is still an error.
+    std::istringstream bad("{\"seq\":0,\"kind\":\"config\"}\n{\"seq\":1,\"ki\n{\"seq\":2}\n");
+    EXPECT_THROW(Journal::load(bad), std::invalid_argument);
+}
+
+TEST(BrokerJournal, StartIsRefusedAfterARestore) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10)); // no orders, empty cursor
+
+    // While down, someone buys and sells: flat again, but fills to book.
+    broker.foreign_fill("SPY", Side::Buy, 5, k100);
+    broker.foreign_fill("SPY", Side::Sell, 5, k100 + 100);
+    ReplayGateway gateway(journal.entries(), &broker);
+    BrokerAdapter restored(config(), gateway);
+    restore(journal.entries(), restored, gateway);
+    EXPECT_FALSE(restored.start(t += 10));
+    EXPECT_NE(restored.start_failure().find("reconcile"), std::string::npos);
+    restored.reconcile(t += 10);
+    EXPECT_EQ(restored.state().fills_applied, 2u); // the fills were read, not skipped
+}
+
+TEST(BrokerJournal, NothingIsSentBeforeReconcileSucceeds) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 5, TimeInForce::GTC, t += 10).status, Status::Sent);
+    broker.cancel_down = true;
+    ASSERT_TRUE(live.cancel(1, t += 10)); // wanted, not yet sent
+    broker.cancel_down = false;
+
+    broker.extra_position = 7; // the broker disagrees
+    broker.log.clear();
+    ReplayGateway gateway(journal.entries(), &broker);
+    BrokerAdapter restored(config(), gateway);
+    restore(journal.entries(), restored, gateway);
+    EXPECT_FALSE(restored.reconcile(t += 10));
+    EXPECT_EQ(count_prefix(broker.log, "cancel"), 0u);
+    broker.extra_position = 0;
+    EXPECT_TRUE(restored.reconcile(t += 10)) << restored.start_failure();
+    EXPECT_EQ(count_prefix(broker.log, "cancel"), 1u); // now it goes
+}
+
+TEST(BrokerJournal, ReconcileComparesBrokerOrderIds) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 5, TimeInForce::GTC, t += 10).status, Status::Sent);
+
+    broker.baseline_id_suffix = "-other"; // same client id and size, another broker order
+    ReplayGateway gateway(journal.entries(), &broker);
+    BrokerAdapter restored(config(), gateway);
+    restore(journal.entries(), restored, gateway);
+    EXPECT_FALSE(restored.reconcile(t += 10));
+    broker.baseline_id_suffix.clear();
+    EXPECT_TRUE(restored.reconcile(t += 10)) << restored.start_failure();
+}
+
 } // namespace
 } // namespace fulcrum::broker

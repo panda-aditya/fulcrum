@@ -84,7 +84,7 @@ bool BrokerAdapter::start(Timestamp now) {
     advance_clock(now);
     record(journal_detail::input("start", now));
     if (started_) return true;
-    if (!orders_.empty() || fills_applied_ != 0 || !fill_cursor_.empty()) {
+    if (ever_started_ || !orders_.empty() || fills_applied_ != 0 || !fill_cursor_.empty()) {
         start_failure_ = "the adapter already has history: use reconcile()";
         return false;
     }
@@ -101,6 +101,7 @@ bool BrokerAdapter::start(Timestamp now) {
     }
     fill_cursor_ = b.last_fill_id;
     started_ = true;
+    ever_started_ = true;
     start_failure_.clear();
     return true;
 }
@@ -137,8 +138,8 @@ bool BrokerAdapter::reconcile(Timestamp now) {
         const auto it = std::find_if(b.open_orders.begin(), b.open_orders.end(), [&](const OrderReport& r) {
             return r.client_order_id == order.client_order_id;
         });
-        if (it == b.open_orders.end() || it->side != order.side || it->quantity != order.quantity ||
-            it->filled_quantity != order.broker_filled) {
+        if (it == b.open_orders.end() || it->broker_order_id != order.broker_order_id || it->side != order.side ||
+            it->quantity != order.quantity || it->filled_quantity != order.broker_filled) {
             start_failure_ = "order " + order.client_order_id + " is not open at the broker as the adapter has it";
             return false;
         }
@@ -150,8 +151,10 @@ bool BrokerAdapter::reconcile(Timestamp now) {
         return false;
     }
     started_ = true;
+    ever_started_ = true;
     start_failure_.clear();
-    finish_orders(); // replacements held while not started can go now
+    send_cancels();  // nothing went out while unverified; cancels first,
+    finish_orders(); // then replacements held while not started
     return true;
 }
 
@@ -185,8 +188,12 @@ BrokerAdapter::SubmitOutcome BrokerAdapter::submit(OrderId id, Side side, OrderT
         return outcome;
     }
     settle_unknown();
-    if (!any_unknown() && fills_deferred_) read_fills(); // fills that waited for that settlement
-    if (any_unknown() || fills_deferred_) {
+    if (!any_unknown() && fills_behind_) read_fills(); // fills that waited, or a feed that was down
+    if (halted_) { // what was just read may have halted it
+        outcome.refusal = Refusal::Halted;
+        return outcome;
+    }
+    if (any_unknown() || fills_behind_) {
         outcome.refusal = Refusal::Unreconciled;
         return outcome;
     }
@@ -240,8 +247,12 @@ BrokerAdapter::SubmitOutcome BrokerAdapter::replace(OrderId id, OrderId new_id, 
         return outcome;
     }
     settle_unknown();
-    if (!any_unknown() && fills_deferred_) read_fills(); // fills that waited for that settlement
-    if (any_unknown() || fills_deferred_) {
+    if (!any_unknown() && fills_behind_) read_fills(); // fills that waited, or a feed that was down
+    if (halted_) { // what was just read may have halted it
+        outcome.refusal = Refusal::Halted;
+        return outcome;
+    }
+    if (any_unknown() || fills_behind_) {
         outcome.refusal = Refusal::Unreconciled;
         return outcome;
     }
@@ -365,7 +376,9 @@ BrokerAdapter::State BrokerAdapter::state() const {
     s.unbooked_fills = unbooked_fills_;
     s.last_timestamp = last_timestamp_;
     s.fills_applied = fills_applied_;
-    s.fills_deferred = fills_deferred_;
+    s.fills_behind = fills_behind_;
+    s.ever_started = ever_started_;
+    s.mismatched_reports = mismatched_reports_;
     return s;
 }
 
@@ -449,6 +462,11 @@ bool BrokerAdapter::any_unknown() const {
 }
 
 void BrokerAdapter::send(TrackedOrder& order, SubmitOutcome* outcome) {
+    if (halted_ || !started_) { // the last check before anything goes out
+        order.state = OrderState::NotSent;
+        if (outcome) outcome->refusal = halted_ ? Refusal::Halted : Refusal::NotStarted;
+        return;
+    }
     const OrderIntent intent{order.client_order_id, config_.symbol, order.side,
                              order.limit_price,     order.quantity, order.time_in_force};
     // Unknown until the broker answers: if the process dies here, the
@@ -481,8 +499,18 @@ void BrokerAdapter::send(TrackedOrder& order, SubmitOutcome* outcome) {
     if (outcome) *outcome = local;
 }
 
-void BrokerAdapter::apply_report(TrackedOrder& order, const OrderReport& report) {
-    if (order.broker_order_id.empty() && !report.broker_order_id.empty()) {
+bool BrokerAdapter::apply_report(TrackedOrder& order, const OrderReport& report) {
+    // The report must be this order: same client id, symbol, side and
+    // size, and the same broker id once that is known. Anything else is
+    // not settled by it, and engages the kill switch.
+    if (report.client_order_id != order.client_order_id || report.symbol != config_.symbol ||
+        report.side != order.side || report.quantity != order.quantity || report.broker_order_id.empty() ||
+        (!order.broker_order_id.empty() && report.broker_order_id != order.broker_order_id)) {
+        ++mismatched_reports_;
+        engage_kill_switch_internal();
+        return false;
+    }
+    if (order.broker_order_id.empty()) {
         order.broker_order_id = report.broker_order_id;
         by_broker_id_[report.broker_order_id] = order.id;
     }
@@ -490,6 +518,7 @@ void BrokerAdapter::apply_report(TrackedOrder& order, const OrderReport& report)
     order.broker_filled = std::max(order.broker_filled, report.filled_quantity);
     if (!order.broker_terminal) order.broker_status = report.status;
     if (is_terminal(report.status)) order.broker_terminal = true; // never un-terminates
+    return true;
 }
 
 void BrokerAdapter::settle_unknown() {
@@ -498,9 +527,31 @@ void BrokerAdapter::settle_unknown() {
         const LookupResponse r = call_lookup(order.client_order_id);
         if (r.outcome == Outcome::Ok && r.report) {
             apply_report(order, *r.report);
-        } else if (r.outcome == Outcome::Rejected && last_timestamp_ &&
-                   *last_timestamp_ - order.sent_at >= config_.unknown_grace) {
-            order.state = OrderState::Rejected; // still not there: the broker never got it
+            continue;
+        }
+        // Not found. Right after a timeout that proves nothing: the broker
+        // may still be accepting it. Once unknown_grace has passed, ask the
+        // broker to settle it: send the same order again, with the same
+        // client_order_id, which the broker accepts at most once.
+        //   accepted       -> it never existed before; it is live now
+        //   duplicate id   -> it exists (Ambiguous): look it up again later
+        //   refused        -> the broker has no order with this id
+        //   no answer      -> still unknown
+        // Not while halted or with the kill switch on: it stays reserved.
+        if (r.outcome != Outcome::Rejected || !last_timestamp_ ||
+            *last_timestamp_ - order.sent_at < config_.unknown_grace || halted_ ||
+            risk_.kill_switch_engaged(config_.account)) {
+            continue;
+        }
+        const OrderIntent intent{order.client_order_id, config_.symbol, order.side,
+                                 order.limit_price,     order.quantity, order.time_in_force};
+        const SubmitResponse probe = call_submit(intent);
+        if (probe.outcome == Outcome::Ok && !probe.broker_order_id.empty()) {
+            order.broker_order_id = probe.broker_order_id;
+            by_broker_id_[probe.broker_order_id] = order.id;
+            order.state = OrderState::Working;
+        } else if (probe.outcome == Outcome::Rejected) {
+            order.state = OrderState::Rejected;
         }
     }
 }
@@ -509,7 +560,10 @@ bool BrokerAdapter::read_fills() {
     for (;;) {
         const std::string before = fill_cursor_;
         const FillPage page = call_fills(fill_cursor_);
-        if (page.outcome != Outcome::Ok) return false;
+        if (page.outcome != Outcome::Ok) {
+            fills_behind_ = true;
+            return false;
+        }
         for (const Fill& fill : page.fills) {
             // Seen before (booked, or held after a halt), or another symbol:
             // nothing to book, but the cursor moves past it.
@@ -521,17 +575,20 @@ bool BrokerAdapter::read_fills() {
             // the cursor, until that submit is settled; nothing new takes
             // risk until it has been read.
             if (fill.problem.empty() && by_broker_id_.count(fill.broker_order_id) == 0 && any_unknown()) {
-                fills_deferred_ = true;
+                fills_behind_ = true;
                 return false;
             }
             book(fill);
             fill_cursor_ = fill.activity_id;
         }
         if (!page.more || page.fills.empty()) {
-            fills_deferred_ = false;
+            fills_behind_ = false;
             return true;
         }
-        if (fill_cursor_ == before) return false; // a full page that doesn't move the cursor: the feed is stuck
+        if (fill_cursor_ == before) { // a full page that doesn't move the cursor: the feed is stuck
+            fills_behind_ = true;
+            return false;
+        }
     }
 }
 
@@ -556,11 +613,15 @@ void BrokerAdapter::book(const Fill& fill) {
     // other side must not shrink what it still has reserved.
     auto it = by_broker_id_.find(fill.broker_order_id);
     bool explained = false;
+    // Nor does an overfill: the order keeps its reservation until the
+    // discrepancy is looked into.
     if (it != by_broker_id_.end() && fill.side == orders_.at(it->second).side) {
         TrackedOrder& order = orders_.at(it->second);
         explained = fill.quantity <= order.quantity - std::min(order.booked, order.quantity);
-        order.booked = saturating_add(order.booked, fill.quantity);
-        order.broker_filled = std::max(order.broker_filled, order.booked);
+        if (explained) {
+            order.booked = saturating_add(order.booked, fill.quantity);
+            order.broker_filled = std::max(order.broker_filled, order.booked);
+        }
     }
     if (!explained) {
         unexplained_fills_.push_back(fill);
@@ -578,7 +639,10 @@ bool BrokerAdapter::refresh_statuses() {
             complete = false;
             continue;
         }
-        apply_report(order, *r.report);
+        if (!apply_report(order, *r.report)) {
+            complete = false;
+            continue;
+        }
         // A cancel the broker answered but that hasn't taken: still live and
         // not pending cancel, so ask again.
         if (order.cancel_wanted && order.cancel_sent && !order.broker_terminal &&
@@ -590,6 +654,7 @@ bool BrokerAdapter::refresh_statuses() {
 }
 
 void BrokerAdapter::send_cancels() {
+    if (!started_) return; // after a restore, nothing goes out until reconcile() has verified
     for (auto& [id, order] : orders_) {
         if (order.state != OrderState::Working || order.broker_terminal || !order.cancel_wanted ||
             order.cancel_sent || order.broker_order_id.empty()) {
@@ -611,7 +676,7 @@ void BrokerAdapter::finish_orders() {
     if (!started_) return;
     for (auto& [id, order] : orders_) {
         if (order.state != OrderState::AwaitingOriginal) continue;
-        if (any_unknown()) return; // one unsettled submit at a time
+        if (any_unknown() || fills_behind_) return; // one unsettled submit at a time, and the feed read
         const TrackedOrder& original = orders_.at(*order.replaces);
         if (original.state != OrderState::Done && original.state != OrderState::Rejected) continue;
         // Only a confirmed cancel lets the replacement go: if the original
