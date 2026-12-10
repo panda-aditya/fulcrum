@@ -25,6 +25,7 @@ jobs:
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Debug
           -DFULCRUM_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
+          -DFULCRUM_BUILD_BENCH=ON
 
       - name: Build
         run: cmake --build build

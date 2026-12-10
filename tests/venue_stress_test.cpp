@@ -1,6 +1,9 @@
 #include "fulcrum/order_generator.hpp"
 #include "fulcrum/venue.hpp"
 
+#include "golden.hpp"
+#include "replay_hash.hpp"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -42,42 +45,11 @@ struct Coverage {
 };
 
 struct SessionOutcome {
-    std::uint64_t hash = 14695981039346656037ULL; // FNV-1a over every result
+    replay::ReplayHash hash; // every result, every manual kill's cancels, then the final book and ledger
     std::map<AccountId, std::int64_t> positions;
     std::map<AccountId, std::int64_t> realized;
     Coverage coverage;
 };
-
-void mix(std::uint64_t& h, std::uint64_t v) {
-    for (int i = 0; i < 8; ++i) {
-        h ^= (v >> (8 * i)) & 0xff;
-        h *= 1099511628211ULL;
-    }
-}
-
-void mix_result(std::uint64_t& h, const Venue::Result& r) {
-    mix(h, static_cast<std::uint64_t>(r.status));
-    mix(h, r.reject_reason ? static_cast<std::uint64_t>(*r.reject_reason) + 1 : 0);
-    mix(h, r.trades.size());
-    for (const Trade& t : r.trades) {
-        mix(h, t.seq);
-        mix(h, t.buy_order_id);
-        mix(h, t.sell_order_id);
-        mix(h, t.buy_account);
-        mix(h, t.sell_account);
-        mix(h, t.aggressor_order_id);
-        mix(h, static_cast<std::uint64_t>(t.price));
-        mix(h, t.quantity);
-    }
-    mix(h, r.resting_quantity);
-    for (const auto& c : r.self_trade_cancelled) {
-        mix(h, c.order_id);
-        mix(h, c.quantity);
-    }
-    mix(h, r.aggressor_cancelled_quantity);
-    for (AccountId a : r.killed_accounts) mix(h, a);
-    for (OrderId id : r.kill_cancelled) mix(h, id);
-}
 
 // Drives one venue through a seeded session. When `check` is set, every
 // invariant is asserted after every message (via gtest ASSERTs, so a
@@ -102,7 +74,7 @@ void run_session(std::uint64_t seed, bool check, SessionOutcome& out) {
     Coverage& cov = out.coverage;
 
     auto absorb = [&](const Venue::Result& r) {
-        mix_result(out.hash, r);
+        out.hash.venue_result(r);
         if (r.reject_reason) ++cov.rejects[*r.reject_reason];
         cov.self_trade_cancels += r.self_trade_cancelled.size();
         cov.kills += r.killed_accounts.size();
@@ -119,9 +91,9 @@ void run_session(std::uint64_t seed, bool check, SessionOutcome& out) {
         const Timestamp now = event.timestamp_ns;
 
         // A few scheduled manual switches.
-        if (i == 5'000) venue.engage_kill_switch(5);
+        if (i == 5'000) out.hash.order_ids(venue.engage_kill_switch(5));
         if (i == 9'000) venue.disengage_kill_switch(5);
-        if (i == 15'000) venue.engage_global_kill_switch();
+        if (i == 15'000) out.hash.order_ids(venue.engage_global_kill_switch());
         if (i == 15'100) venue.disengage_global_kill_switch();
 
         if (event.type == OrderGenerator::EventType::Add) {
@@ -228,6 +200,8 @@ void run_session(std::uint64_t seed, bool check, SessionOutcome& out) {
         ASSERT_EQ(net, 0) << "positions don't net to zero at event " << i;
     }
 
+    out.hash.book(venue.book());
+    out.hash.ledger(venue.positions());
     for (AccountId a = 1; a <= kAccounts; ++a) {
         out.positions[a] = venue.positions().position(a);
         out.realized[a] = venue.positions().realized_pnl(a);
@@ -262,8 +236,17 @@ TEST(VenueStressTest, Determinism_SameSeedSameEventLog_DifferentSeedDifferent) {
     run_session(2026, /*check=*/false, b);
     run_session(2027, /*check=*/false, other);
 
-    EXPECT_EQ(a.hash, b.hash);
+    EXPECT_EQ(a.hash.value(), b.hash.value());
     EXPECT_EQ(a.positions, b.positions);
     EXPECT_EQ(a.realized, b.realized);
-    EXPECT_NE(a.hash, other.hash);
+    EXPECT_NE(a.hash.value(), other.hash.value());
+}
+
+// Pins the exact outcome of a seeded session. An internal change (such as
+// a performance rewrite) must leave this unchanged; a deliberate behaviour
+// change must re-pin it and say why in its commit.
+TEST(GoldenReplay, VenueSession) {
+    SessionOutcome out;
+    run_session(2026, /*check=*/false, out);
+    test::expect_golden(out.hash.value(), test::golden::kVenueSession, "kVenueSession");
 }

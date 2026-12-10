@@ -16,8 +16,16 @@ add_executable(fulcrum_tests
     risk_engine_test.cpp
     venue_test.cpp
     venue_stress_test.cpp
+    golden_replay_test.cpp
 )
 target_link_libraries(fulcrum_tests PRIVATE fulcrum_core GTest::gtest_main)
+# Header-only replay hash shared with the benchmark harness.
+target_include_directories(fulcrum_tests PRIVATE ${PROJECT_SOURCE_DIR}/bench)
+
+if(FULCRUM_BUILD_BENCH)
+    target_sources(fulcrum_tests PRIVATE latency_histogram_test.cpp stopwatch_test.cpp)
+    target_link_libraries(fulcrum_tests PRIVATE fulcrum_bench_support)
+endif()
 
 include(GoogleTest)
 gtest_discover_tests(fulcrum_tests)

@@ -98,6 +98,29 @@ public:
     // copying a whole level just to read its first element.
     std::optional<OrderId> front_at(Side side, Price price) const;
 
+    // Calls `visit(const Order&)` for the resting orders on `side`, best
+    // price first and in time priority within a price, until `visit`
+    // returns false. Copies nothing, so a caller that needs only the front
+    // of the book stops after the orders it looks at instead of paying for
+    // the whole side. `visit` must not modify the book.
+    template <class Visit>
+    void for_each_order(Side side, Visit&& visit) const {
+        auto walk = [&](const auto& levels) {
+            for (const auto& [price, ids] : levels) {
+                for (OrderId id : ids) {
+                    // at(): a level never holds an id missing from orders_, but if
+                    // it did, throw rather than read past the end.
+                    if (!visit(orders_.at(id).order)) return;
+                }
+            }
+        };
+        if (side == Side::Buy) {
+            walk(bids_);
+        } else {
+            walk(asks_);
+        }
+    }
+
     // Every resting order, in arrival (sequence) order. O(n log n): for
     // mass cancels and test invariants, not the hot path. Sorted by seq so
     // the result never depends on hash-map iteration order.

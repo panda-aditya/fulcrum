@@ -452,6 +452,43 @@ TEST(OrderBookTest, RestingOrders_InSequenceOrder_AndOrdersOfAccount) {
     EXPECT_TRUE(book.orders_of(9).empty());
 }
 
+TEST(OrderBookTest, ForEachOrder_BestPriceFirst_TimePriorityWithinAPrice) {
+    OrderBook book("TEST");
+    book.add_order(1, 1, Side::Buy, 9990, 5);
+    book.add_order(2, 1, Side::Buy, 10000, 5);
+    book.add_order(3, 2, Side::Buy, 9990, 5);
+    book.add_order(4, 2, Side::Buy, 10000, 5);
+    book.add_order(5, 1, Side::Sell, 10020, 5);
+    book.add_order(6, 1, Side::Sell, 10010, 5);
+    book.add_order(7, 2, Side::Sell, 10010, 5);
+
+    std::vector<OrderId> bids, asks;
+    book.for_each_order(Side::Buy, [&](const Order& o) { bids.push_back(o.id); return true; });
+    book.for_each_order(Side::Sell, [&](const Order& o) { asks.push_back(o.id); return true; });
+    EXPECT_EQ(bids, (std::vector<OrderId>{2, 4, 1, 3})); // highest bid first
+    EXPECT_EQ(asks, (std::vector<OrderId>{6, 7, 5}));    // lowest ask first
+}
+
+TEST(OrderBookTest, ForEachOrder_StopsWhenVisitReturnsFalse) {
+    OrderBook book("TEST");
+    for (OrderId id = 1; id <= 10; ++id) book.add_order(id, 1, Side::Sell, 10000 + static_cast<Price>(id), 1);
+
+    std::vector<OrderId> seen;
+    book.for_each_order(Side::Sell, [&](const Order& o) {
+        seen.push_back(o.id);
+        return seen.size() < 3;
+    });
+    EXPECT_EQ(seen, (std::vector<OrderId>{1, 2, 3}));
+}
+
+TEST(OrderBookTest, ForEachOrder_EmptySide_VisitsNothing) {
+    OrderBook book("TEST");
+    book.add_order(1, 1, Side::Buy, 10000, 5);
+    int visits = 0;
+    book.for_each_order(Side::Sell, [&](const Order&) { ++visits; return true; });
+    EXPECT_EQ(visits, 0);
+}
+
 // --- copy/move contract and open-quantity capacity ---
 
 static_assert(!std::is_copy_constructible_v<OrderBook>, "a copy's level iterators would point into the original");
