@@ -82,6 +82,24 @@ auto parse_result(const json& j, F f) {
 
 } // namespace
 
+json to_json(const AdapterConfig& c) {
+    const RiskLimits& l = c.limits;
+    return {{"version", 1},
+            {"account", c.account},
+            {"symbol", c.symbol},
+            {"max_abs_price", c.max_abs_price},
+            {"client_id_prefix", c.client_id_prefix},
+            {"limits",
+             {{"max_order_quantity", l.max_order_quantity},
+              {"max_order_notional", l.max_order_notional},
+              {"max_long", l.max_long},
+              {"max_short", l.max_short},
+              {"price_band_ticks", l.price_band_ticks},
+              {"max_orders_per_window", l.max_orders_per_window},
+              {"rate_window", l.rate_window},
+              {"max_loss", l.max_loss}}}};
+}
+
 json to_json(const OrderIntent& i) {
     return {{"client_order_id", i.client_order_id}, {"symbol", i.symbol},  {"side", side_name(i.side)},
             {"limit_price", i.limit_price},         {"qty", i.quantity}, {"tif", tif_name(i.time_in_force)}};
@@ -162,11 +180,16 @@ Baseline baseline_from(const json& j) {
 // ---------------------------------------------------------------- Journal
 
 void Journal::append(json entry) {
+    if (failed_) throw JournalError("journal: an earlier write failed");
     json line = {{"seq", static_cast<std::uint64_t>(entries_.size())}};
     for (auto& [key, value] : entry.items()) line[key] = value;
     if (sink_) {
         *sink_ << line.dump() << '\n';
         sink_->flush();
+        if (!*sink_) {
+            failed_ = true;
+            throw JournalError("journal: write failed");
+        }
     }
     entries_.push_back(std::move(line));
 }
@@ -196,6 +219,7 @@ std::vector<json> Journal::load(std::istream& in) {
 // ---------------------------------------------------------------- replay
 
 ReplayGateway::ReplayGateway(const std::vector<json>& entries, BrokerGateway* live) : live_(live) {
+    if (!live_) is_live_ = false;
     for (const json& e : entries) {
         const std::string kind = e.at("kind").get<std::string>();
         if (kind == "call") {
@@ -231,8 +255,8 @@ json call_entry(const char* op) { return {{"kind", "call"}, {"op", op}}; }
 
 SubmitResponse ReplayGateway::submit(const OrderIntent& intent) {
     if (exhausted()) {
-        if (!live_) throw ReplayMismatch("journal replay: a submit past the end of the journal");
-        return live_->submit(intent);
+        if (live_ && is_live_) return live_->submit(intent);
+        return {}; // replaying a call the crash cut off: it never left, answer Ambiguous
     }
     json call = call_entry("submit");
     call["intent"] = to_json(intent);
@@ -242,8 +266,8 @@ SubmitResponse ReplayGateway::submit(const OrderIntent& intent) {
 
 CancelResponse ReplayGateway::cancel(const std::string& id) {
     if (exhausted()) {
-        if (!live_) throw ReplayMismatch("journal replay: a cancel past the end of the journal");
-        return live_->cancel(id);
+        if (live_ && is_live_) return live_->cancel(id);
+        return {}; // replaying a call the crash cut off: it never left, answer Ambiguous
     }
     json call = call_entry("cancel");
     call["broker_order_id"] = id;
@@ -253,8 +277,8 @@ CancelResponse ReplayGateway::cancel(const std::string& id) {
 
 LookupResponse ReplayGateway::lookup(const std::string& id) {
     if (exhausted()) {
-        if (!live_) throw ReplayMismatch("journal replay: a lookup past the end of the journal");
-        return live_->lookup(id);
+        if (live_ && is_live_) return live_->lookup(id);
+        return {}; // replaying a call the crash cut off: it never left, answer Ambiguous
     }
     json call = call_entry("lookup");
     call["client_order_id"] = id;
@@ -264,8 +288,8 @@ LookupResponse ReplayGateway::lookup(const std::string& id) {
 
 FillPage ReplayGateway::fills_after(const std::string& after) {
     if (exhausted()) {
-        if (!live_) throw ReplayMismatch("journal replay: a fill read past the end of the journal");
-        return live_->fills_after(after);
+        if (live_ && is_live_) return live_->fills_after(after);
+        return {}; // replaying a call the crash cut off: it never left, answer Ambiguous
     }
     json call = call_entry("fills_after");
     call["after"] = after;
@@ -275,8 +299,8 @@ FillPage ReplayGateway::fills_after(const std::string& after) {
 
 Baseline ReplayGateway::baseline(const std::string& symbol) {
     if (exhausted()) {
-        if (!live_) throw ReplayMismatch("journal replay: a baseline past the end of the journal");
-        return live_->baseline(symbol);
+        if (live_ && is_live_) return live_->baseline(symbol);
+        return {}; // replaying a call the crash cut off: it never left, answer Ambiguous
     }
     json call = call_entry("baseline");
     call["symbol"] = symbol;
@@ -285,8 +309,20 @@ Baseline ReplayGateway::baseline(const std::string& symbol) {
 }
 
 void replay_inputs(const std::vector<json>& entries, BrokerAdapter& adapter, const ReplayGateway& gateway) {
+    if (gateway.is_live()) throw ReplayMismatch("journal replay: the gateway is already live");
+    bool configured = false;
     for (const json& e : entries) {
+        if (e.at("kind") == "config") {
+            json recorded = e.at("config");
+            if (recorded != to_json(adapter.config())) {
+                throw ReplayMismatch("journal replay: the journal was written with a different configuration: " +
+                                     recorded.dump());
+            }
+            configured = true;
+            continue;
+        }
         if (e.at("kind") != "input") continue;
+        if (!configured) throw ReplayMismatch("journal replay: an input before the configuration");
         const std::string op = e.at("op").get<std::string>();
         const Timestamp now = e.at("now").get<Timestamp>();
         if (op == "start") {
@@ -321,9 +357,10 @@ void replay_inputs(const std::vector<json>& entries, BrokerAdapter& adapter, con
     }
 }
 
-void restore(const std::vector<json>& entries, BrokerAdapter& adapter, const ReplayGateway& gateway) {
+void restore(const std::vector<json>& entries, BrokerAdapter& adapter, ReplayGateway& gateway) {
     replay_inputs(entries, adapter, gateway);
     adapter.require_reconcile();
+    gateway.go_live();
 }
 
 // Used by BrokerAdapter to write its entries.

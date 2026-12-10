@@ -90,6 +90,7 @@ TEST(BrokerJournal, ReplayRebuildsTheSameStateJournalAndNextDecisions) {
     Journal rewritten;
     BrokerAdapter replayed(config(5), gateway, &rewritten);
     replay_inputs(entries, replayed, gateway);
+    gateway.go_live(); // carry on against the broker from here
 
     EXPECT_EQ(replayed.state(), original.state());
     EXPECT_EQ(rewritten.entries(), entries);
@@ -248,6 +249,73 @@ TEST(BrokerJournal, PricesAreIntegers) {
     a.update_quote(k100 - 100, k100 + 100, 2);
     EXPECT_NE(text.str().find("\"bid\":999900"), std::string::npos);
     EXPECT_EQ(text.str().find('.'), std::string::npos); // no decimal point anywhere
+}
+
+// ------------------------------------------------------- review-2 fixes
+
+// A crash can cut the journal after any entry. Restoring from any prefix
+// must not send anything to the broker before reconcile().
+TEST(BrokerJournal, RestoreFromAnyCutSendsNothingBeforeReconcile) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 10, TimeInForce::GTC, t += 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 4, k100);
+    live.poll(t += 10);
+    ASSERT_EQ(live.replace(1, 2, k100 - 100, 10, t += 10).status, Status::Queued);
+    live.poll(t += 10); // the original is canceled
+    live.poll(t += 10); // the replacement goes out
+    ASSERT_EQ(live.find(2)->state, BrokerAdapter::OrderState::Working);
+    ASSERT_EQ(live.submit(3, Side::Buy, OrderType::Limit, k100, 1, TimeInForce::GTC, t += 10).status, Status::Sent);
+
+    const auto& all = journal.entries();
+    for (std::size_t cut = 1; cut <= all.size(); ++cut) {
+        const std::vector<json> prefix(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(cut));
+        FakeBroker after = broker;
+        after.log.clear();
+        ReplayGateway gateway(prefix, &after);
+        Journal resumed;
+        BrokerAdapter restored(config(), gateway, &resumed);
+        restore(prefix, restored, gateway);
+        EXPECT_TRUE(after.log.empty()) << "cut " << cut << ": " << after.log.front();
+        EXPECT_FALSE(restored.started());
+        // And what it holds is never less than what the live adapter had
+        // reserved at that point (here: never negative, never released).
+        for (const auto& o : restored.state().orders) {
+            if (o.state == BrokerAdapter::OrderState::Unknown) EXPECT_GT(o.quantity, 0u);
+        }
+        restored.reconcile(t + 10'000); // may or may not succeed; must not throw
+    }
+}
+
+TEST(BrokerJournal, FailedJournalWriteStopsTheOrder) {
+    FakeBroker broker;
+    std::ostringstream text;
+    Journal journal(&text);
+    BrokerAdapter a(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(a.start(t += 10));
+    a.update_quote(k100 - 100, k100 + 100, t += 10);
+    text.setstate(std::ios::badbit); // the disk is full
+    EXPECT_THROW(a.submit(1, Side::Buy, OrderType::Limit, k100, 10, TimeInForce::GTC, t += 10), JournalError);
+    EXPECT_EQ(count_prefix(broker.log, "submit"), 0u);
+    EXPECT_TRUE(a.halted());
+    EXPECT_THROW(a.poll(t += 10), JournalError); // and stays failed
+}
+
+TEST(BrokerJournal, ReplayUnderOtherLimitsIsRefused) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(1), broker, &journal);
+    ASSERT_TRUE(live.start(10));
+    ASSERT_EQ(journal.entries().front().at("kind"), "config");
+
+    ReplayGateway gateway(journal.entries());
+    BrokerAdapter other(config(10), gateway);
+    EXPECT_THROW(replay_inputs(journal.entries(), other, gateway), ReplayMismatch);
 }
 
 } // namespace

@@ -74,6 +74,7 @@ BrokerAdapter::BrokerAdapter(AdapterConfig config, BrokerGateway& gateway, Journ
         throw std::invalid_argument("BrokerAdapter: position limits too large for max_abs_price");
     }
     risk_.register_account(config_.account, config_.limits); // validates positivity
+    record({{"kind", "config"}, {"config", to_json(config_)}});
 }
 
 // ---------------------------------------------------------------- inputs
@@ -592,7 +593,13 @@ void BrokerAdapter::sync() {
 // Ambiguous, which is what it was.
 
 void BrokerAdapter::record(nlohmann::json entry) {
-    if (journal_) journal_->append(std::move(entry));
+    if (!journal_) return;
+    try {
+        journal_->append(std::move(entry));
+    } catch (const JournalError&) {
+        halted_ = true; // nothing more goes out that the journal can't show
+        throw;
+    }
 }
 
 SubmitResponse BrokerAdapter::call_submit(const OrderIntent& intent) {
