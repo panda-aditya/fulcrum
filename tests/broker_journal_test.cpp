@@ -543,14 +543,14 @@ TEST(BrokerJournal, JournalOfAnotherVersionIsRefused) {
     BrokerAdapter live(config(), broker, &journal);
     ASSERT_TRUE(live.start(1'000));
     std::vector<nlohmann::json> entries = journal.entries();
-    entries.at(0).at("config")["version"] = 1;
+    entries.at(0).at("config")["version"] = 2; // the previous format
     ReplayGateway gateway(entries, &broker);
     BrokerAdapter restored(config(), gateway);
     try {
         restore(entries, restored, gateway);
-        FAIL() << "a version-1 journal was replayed";
+        FAIL() << "a version-2 journal was replayed";
     } catch (const ReplayMismatch& e) {
-        EXPECT_NE(std::string(e.what()).find("version 1"), std::string::npos) << e.what();
+        EXPECT_NE(std::string(e.what()).find("version 2"), std::string::npos) << e.what();
     }
 }
 

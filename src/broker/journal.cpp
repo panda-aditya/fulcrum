@@ -91,7 +91,8 @@ auto parse_result(const json& j, F f) {
 // Bumped whenever replaying the same inputs would make different calls:
 // a journal of another version is refused rather than misread.
 // 2: an Unknown order is never released by a lookup miss.
-constexpr int kJournalVersion = 2;
+// 3: after release_unknown() the fill feed is read before the next order.
+constexpr int kJournalVersion = 3;
 
 json to_json(const AdapterConfig& c) {
     const RiskLimits& l = c.limits;
