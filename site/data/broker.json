@@ -1,0 +1,10 @@
+{
+  "source": "README.md, Paper-trading smoke run",
+  "date": "2026-12-10",
+  "symbol": "SPY",
+  "bid": "$718.33",
+  "ask": "$718.53",
+  "limit": "$682.41",
+  "replacedAt": "$682.40",
+  "journalEntries": 29
+}

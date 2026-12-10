@@ -1,0 +1,10 @@
+{
+  "source": "README.md, Market data replay",
+  "fixtures": [
+    { "name": "hand-written, every message type, each row worked out by hand", "messages": 21, "rows": "20 / 20", "executions": "4 / 4", "unverifiable": 3 },
+    { "name": "generated from its own Python book", "messages": 3000, "rows": "2,999 / 2,999", "executions": "639 / 639", "unverifiable": 30 },
+    { "name": "the same stream with what a 5-level LOBSTER file leaves out left out", "messages": 2191, "rows": "2,190 / 2,190", "executions": "639 / 639", "unverifiable": 30 }
+  ],
+  "windowed40": { "streams": 40, "messagesEach": 20000, "fullyAgreed": 35 },
+  "short480": { "streams": 480, "messagesEach": 3000, "rowsAgreed": 770303, "rows": 771551, "fillsWrong": 26, "inStreams": 18 }
+}

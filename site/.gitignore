@@ -4,3 +4,5 @@ out/
 next-env.d.ts
 public/wasm/
 test-results/
+public/fixtures/
+*.tsbuildinfo
