@@ -69,4 +69,4 @@ seed 42, 1000000 events after 100000 warmup, 5 repeats
    all                1000000       106 [78.2-139]     80.0 [80.0-90.0]        230 [100-291]        411 [190-461]      1079 [935-1447]     3455 [2431-4927] 43151 [34755-126286]
    throughput: 16505000 calls/s [15286990-16935834]
 
-wrote C:/Users/ADITYA~1/AppData/Local/Temp/claude/s/318860774142/scratchpad/win-now.json
+wrote bench/results/same-commit-windows-msvc.json
