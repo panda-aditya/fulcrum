@@ -139,9 +139,10 @@ std::size_t count_levels(std::string_view text, std::size_t line) {
 
 BookRow parse_book_row(std::string_view text, std::size_t levels, std::size_t line) {
     const auto fields = split(strip_cr(text));
-    if (fields.size() != levels * 4) {
-        throw ParseError(line, "expected " + std::to_string(levels * 4) + " columns, got " +
-                                   std::to_string(fields.size()));
+    // Compared by division, so a huge `levels` can't wrap levels * 4.
+    if (levels == 0 || fields.size() % 4 != 0 || fields.size() / 4 != levels) {
+        throw ParseError(line, "expected " + std::to_string(levels) + " levels of 4 columns, got " +
+                                   std::to_string(fields.size()) + " columns");
     }
 
     BookRow row;
@@ -157,6 +158,7 @@ BookRow parse_book_row(std::string_view text, std::size_t levels, std::size_t li
         if (size == 0) throw ParseError(line, std::string(name) + " level with a price but size 0");
         if (price == dummy) throw ParseError(line, std::string(name) + " level with a dummy price but a size");
         if (ended) throw ParseError(line, std::string(name) + " level after an empty one");
+        if (price <= 0) throw ParseError(line, std::string(name) + " price must be positive");
         side.push_back(Level{price, size});
     };
     for (std::size_t level = 0; level < levels; ++level) {

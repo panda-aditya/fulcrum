@@ -56,13 +56,24 @@ TEST(LobsterReplay, Handwritten_AgreesOnEveryRowAndExecution) {
     EXPECT_FALSE(s.first_wrong_fill_line);
 
     EXPECT_EQ(s.outside_known_depth, 0u);
-    EXPECT_EQ(s.stale_after_wrong_fill, 0u);
+    EXPECT_EQ(s.stale, 0u);
     EXPECT_EQ(s.inconsistent, 0u);
     EXPECT_EQ(s.crossing_submits_skipped, 0u);
     EXPECT_EQ(s.venue_rejects, 0u);
     EXPECT_EQ(s.hidden_volume, 60u);
     EXPECT_EQ(s.cross_volume, 1000u);
     EXPECT_EQ(s.halts, 2u);
+    EXPECT_TRUE(fully_agreed(s));
+}
+
+std::uint64_t execution_total(const ReplayStats& s) {
+    return s.executions_agreed + s.executions_wrong + s.executions_unverifiable + s.executions_unobservable +
+           s.executions_contradicted + s.executions_stale + s.executions_rejected + s.executions_in_first_message;
+}
+
+TEST(LobsterReplay, EveryExecutionLandsInExactlyOneCategory) {
+    const ReplayStats a = replay_handwritten().stats;
+    EXPECT_EQ(execution_total(a), a.by_type[4]);
 }
 
 TEST(LobsterReplay, Handwritten_SameHashEveryRun) {
@@ -82,15 +93,17 @@ TEST(LobsterReplay, Synthetic_AgreesWithAnIndependentBook) {
     EXPECT_EQ(s.executions_unverifiable, 30u);
     EXPECT_EQ(s.executions_wrong, 0u);
     EXPECT_EQ(s.outside_known_depth, 0u);
-    EXPECT_EQ(s.stale_after_wrong_fill, 0u);
+    EXPECT_EQ(s.stale, 0u);
     EXPECT_EQ(s.inconsistent, 0u);
     EXPECT_EQ(s.crossing_submits_skipped, 0u);
     EXPECT_EQ(s.venue_rejects, 0u);
+    EXPECT_EQ(execution_total(s), s.by_type[4]);
+    EXPECT_TRUE(fully_agreed(s));
 
     // The hash uses an explicit byte encoding and no unordered iteration,
     // so this one value must hold on every compiler and platform; CI
     // checks it on Linux GCC, local runs on Windows MSVC.
-    EXPECT_EQ(r.hash, 0x87a8c870c071e2a3ULL);
+    EXPECT_EQ(r.hash, 0x59665b4750cc5f43ULL);
 }
 
 TEST(LobsterReplay, CorruptedRow_IsTheFirstDivergence) {
@@ -159,8 +172,84 @@ TEST(LobsterReplay, WrongFillIsRecordedAndLaterEventsForItsVictimAreStale) {
     const ReplayStats s = replay_strings(messages, book).stats;
     EXPECT_EQ(s.executions_wrong, 1u);
     EXPECT_EQ(s.first_wrong_fill_line, 3u);
-    EXPECT_EQ(s.stale_after_wrong_fill, 1u);
+    EXPECT_EQ(s.stale, 1u);
     EXPECT_EQ(s.first_divergent_line, 4u); // order 2 still rests in ours
+    EXPECT_EQ(s.first_problem_line, 3u);
+    EXPECT_EQ(s.rows_agreed_before_divergence, 1u); // row 2 only: the wrong fill ends the trusted prefix
+    EXPECT_FALSE(fully_agreed(s));
+}
+
+TEST(LobsterReplay, WrongFillEndsTheTrustedPrefixEvenWhenDepthStillAgrees) {
+    // Equal sizes: filling order 1 instead of order 2 leaves the same
+    // aggregate depth, so every row agrees, but the prefix must still end.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,1,2,10,100,1\n"
+        "1.2,4,2,10,100,1\n"
+        "1.3,1,3,5,99,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,100,20\n"
+        "9999999999,0,100,10\n"
+        "9999999999,0,100,10\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.rows_agreed, 3u);
+    EXPECT_EQ(s.rows_agreed_before_divergence, 1u);
+    EXPECT_EQ(s.first_wrong_fill_line, 3u);
+    EXPECT_FALSE(s.first_divergent_line);
+    EXPECT_FALSE(fully_agreed(s));
+}
+
+TEST(LobsterReplay, UnknownIdInsideTheFirstRowsViewIsAContradiction) {
+    // Row 1 shows the whole bid side (one level of a one-level file is
+    // full, so look at a two-level file with one bid): nothing unknown can
+    // rest at 95, so a delete there contradicts the data.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,3,99,10,95,1\n"
+        "1.2,4,98,10,95,1\n";
+    const std::string book =
+        "9999999999,0,100,10,9999999999,0,-9999999999,0\n"
+        "9999999999,0,100,10,9999999999,0,-9999999999,0\n"
+        "9999999999,0,100,10,9999999999,0,-9999999999,0\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.contradicted, 1u);
+    EXPECT_EQ(s.executions_contradicted, 1u);
+    EXPECT_EQ(s.outside_known_depth, 0u);
+    EXPECT_EQ(s.first_problem_line, 2u);
+}
+
+TEST(LobsterReplay, KnownOrderOnTheWrongSideIsLeftAlone) {
+    // The delete names order 1 as a sell; it's a buy. Don't cancel it.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,3,1,10,100,-1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,100,10\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.inconsistent, 1u);
+    EXPECT_EQ(s.rows_agreed, 1u); // the bid is still there
+}
+
+TEST(LobsterReplay, FirstMessageIsCountedLikeAnyOther) {
+    const ReplayStats halt =
+        replay_strings("1.0,7,0,0,-1,-1\n", "9999999999,0,100,10\n").stats;
+    EXPECT_EQ(halt.halts, 1u);
+    const ReplayStats hidden =
+        replay_strings("1.0,5,0,30,100,1\n", "9999999999,0,100,10\n").stats;
+    EXPECT_EQ(hidden.hidden_volume, 30u);
+    const ReplayStats exec =
+        replay_strings("1.0,4,7,5,100,1\n", "9999999999,0,100,10\n").stats;
+    EXPECT_EQ(exec.executions_in_first_message, 1u);
+    EXPECT_EQ(execution_total(exec), 1u);
+}
+
+TEST(LobsterReplay, VolumeTotalsDoNotWrap) {
+    const std::string max = std::to_string(std::numeric_limits<Quantity>::max());
+    EXPECT_THROW(replay_strings("1.0,5,0," + max + ",100,1\n1.1,5,0,1,100,1\n",
+                                "9999999999,0,100,10\n9999999999,0,100,10\n"),
+                 ReplayError);
 }
 
 TEST(LobsterReplay, UnknownOrderOutsideKnownDepthIsCountedAndSkipped) {
@@ -218,6 +307,8 @@ TEST(LobsterReplay, OneSidedFirstRowAndPriceAboveTheCap) {
     const ReplayStats s = replay_strings(messages, book, config).stats;
     EXPECT_EQ(s.venue_rejects, 1u);
     EXPECT_EQ(s.rejects_by_reason.at(RejectReason::PriceOutOfRange), 1u);
+    EXPECT_EQ(s.rows_agreed, 1u);     // the rejected ask is beyond the file's one level
+    EXPECT_FALSE(fully_agreed(s));   // but a reject is never full agreement
 }
 
 TEST(LobsterReplay, FeedIdsNeverCollideWithInternalIds) {

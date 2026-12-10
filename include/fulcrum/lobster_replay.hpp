@@ -51,18 +51,31 @@ struct ReplayStats {
     // occupied levels exactly, on both sides.
     std::uint64_t rows_scored = 0;
     std::uint64_t rows_agreed = 0;
+    // Rows agreeing before the first problem of any kind (a row mismatch, a
+    // wrong or contradicted fill, an inconsistency, a stale event, a
+    // skipped crossing submit or a venue reject): the trusted prefix.
     std::uint64_t rows_agreed_before_divergence = 0;
-    std::optional<std::size_t> first_divergent_line;
+    std::optional<std::size_t> first_divergent_line;  // first row that disagreed
+    std::optional<std::size_t> first_wrong_fill_line; // first execution filled differently
+    std::optional<std::size_t> first_problem_line;    // first problem of any kind
 
-    // Visible executions (type 4).
+    // Every visible execution (type 4) lands in exactly one of these.
     std::uint64_t executions_agreed = 0;      // one fill, against the order LOBSTER names, at its price and size
-    std::uint64_t executions_wrong = 0;       // anything else
+    std::uint64_t executions_wrong = 0;       // our engine filled something else
     std::uint64_t executions_unverifiable = 0; // one exact fill against anonymous liquidity
-    std::optional<std::size_t> first_wrong_fill_line;
+    std::uint64_t executions_unobservable = 0; // unknown id priced beyond the first row's view: no history
+    std::uint64_t executions_contradicted = 0; // unknown id where the first row says none could be, or a known
+                                               // order on the other side or at another price
+    std::uint64_t executions_stale = 0;       // names an order our replay already removed
+    std::uint64_t executions_rejected = 0;    // the venue refused the IOC
+    std::uint64_t executions_in_first_message = 0; // already in row 1, so nothing to decide
 
-    std::uint64_t outside_known_depth = 0;    // unknown id, no anonymous liquidity at its price: skipped
-    std::uint64_t stale_after_wrong_fill = 0; // event for an order a wrong fill already removed: skipped
-    std::uint64_t inconsistent = 0;           // sizes or prices that don't add up with our book
+    // Cancels and deletes (types 2 and 3) that couldn't be applied.
+    std::uint64_t outside_known_depth = 0; // unknown id priced beyond the first row's view: skipped
+    std::uint64_t contradicted = 0;        // unknown id where the first row says none could be: skipped
+    std::uint64_t stale = 0;               // names an order our replay already removed: skipped
+
+    std::uint64_t inconsistent = 0;           // sizes, sides or prices that don't add up with our book
     std::uint64_t crossing_submits_skipped = 0; // a submit that would trade against our book: skipped
     std::uint64_t venue_rejects = 0;          // anything the venue didn't accept
     std::map<RejectReason, std::uint64_t> rejects_by_reason;
@@ -71,6 +84,11 @@ struct ReplayStats {
     Quantity cross_volume = 0;  // type 6
     std::uint64_t halts = 0;    // type 7
 };
+
+// True when nothing disagreed and nothing was skipped or refused. Fills
+// against anonymous liquidity are allowed: they agree as far as the data
+// can show.
+bool fully_agreed(const ReplayStats& stats);
 
 class ReplayError : public std::runtime_error {
 public:
@@ -105,7 +123,7 @@ public:
     const Venue& venue() const; // throws std::logic_error before initialise
 
 private:
-    enum class TargetKind { Known, Anonymous, Stale, Outside };
+    enum class TargetKind { Known, Anonymous, Stale, Unobservable, Contradicted };
     struct Target {
         TargetKind kind;
         OrderId internal = 0;
@@ -118,6 +136,10 @@ private:
     std::uint64_t hash_ = 14695981039346656037ULL; // FNV-1a 64 offset basis
     Timestamp last_time_ = 0;
     bool finished_ = false;
+    // The worst price each side of row 1 showed, if that side was full:
+    // only orders priced beyond it can be missing from our book.
+    std::optional<Price> initial_worst_bid_;
+    std::optional<Price> initial_worst_ask_;
 
     // Every venue order id comes from here, whatever its source, so feed
     // ids can never collide with ours.
@@ -127,21 +149,26 @@ private:
     // Anonymous liquidity: one order per side and price.
     std::map<std::pair<Side, Price>, OrderId> anonymous_;
     std::unordered_map<OrderId, std::pair<Side, Price>> anonymous_by_id_;
-    // Feed ids of known orders a wrong fill removed. Lookups only, never
+    // Feed ids of known orders the venue removed before the feed did (a
+    // wrong fill, a kill switch, self-trade prevention). An entry is
+    // retired when the feed deletes the order or reuses its id, so this
+    // holds at most one entry per such order. Lookups only, never
     // iterated, so the unordered containers can't affect any result.
-    std::unordered_set<OrderId> removed_by_wrong_fill_;
+    std::unordered_set<OrderId> removed_early_;
 
     Venue& venue_ref();
     OrderId allocate(std::size_t line);
     Target resolve(const Message& message) const;
-    void count(const Message& message);
+    bool beyond_initial_view(Side side, Price price) const;
+    void count(const Message& message, std::size_t line);
+    void problem(std::size_t line);
     void check_time(Timestamp time, std::size_t line);
-    void record(const Venue::Result& result);
+    void record(const Venue::Result& result, std::size_t line);
     void release_gone(const Venue::Result& result, std::optional<OrderId> expected);
-    void release_if_gone(OrderId internal);
+    void release(OrderId internal, bool early);
 
     void submit(const Message& message, std::size_t line);
-    void cancel_part(const Message& message, const Target& target, bool is_delete);
+    void cancel_part(const Message& message, const Target& target, bool is_delete, std::size_t line);
     void execute(const Message& message, const Target& target, std::size_t line);
     void score(const BookRow& row, std::size_t line);
 

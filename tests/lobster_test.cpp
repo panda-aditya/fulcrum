@@ -96,6 +96,11 @@ TEST(LobsterBook, RejectsInconsistentRows) {
         {"101,5,99,5,102,5,100,5", 2},        // bids rising
         {"100,5,100,5", 1},                   // locked
         {"100,5,101,5", 1},                   // crossed
+        {"1,1,-9223372036854775808,1", 1},    // nonpositive bid
+        {"0,1,9999999999,0", 1},              // zero ask (and a dummy bid with the ask's padding)
+        {"101,5,100,5", 0},                   // zero levels
+        {"101,5,100,5", 2},                   // too few columns for 2 levels
+        {"101,5,100,5", static_cast<std::size_t>(-1) / 4 + 2}, // levels * 4 would wrap to 4
     };
     for (const Case& c : bad) {
         EXPECT_THROW(parse_book_row(c.line, c.levels, 3), ParseError) << c.line;

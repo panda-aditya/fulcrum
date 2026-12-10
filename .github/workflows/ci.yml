@@ -32,3 +32,19 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  # The same suite on MSVC, so pinned hashes are checked on both compilers
+  # and standard libraries.
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DFULCRUM_BUILD_BENCH=ON
+
+      - name: Build
+        run: cmake --build build --config Debug
+
+      - name: Test
+        run: ctest --test-dir build -C Debug --output-on-failure

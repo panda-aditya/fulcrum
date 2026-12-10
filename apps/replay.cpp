@@ -5,7 +5,8 @@
 //
 // Prints what happened and how much of it agreed with LOBSTER, plus the
 // replay hash. Exit codes: 0 done, 1 bad input or error, 4 with
-// --expect-full-agreement when any row or execution disagreed.
+// --expect-full-agreement when anything disagreed, was skipped or was
+// refused (fills against orders from before the file are allowed).
 
 #include "fulcrum/lobster_replay.hpp"
 
@@ -86,10 +87,9 @@ int main(int argc, char** argv) {
               << ", cross " << s.by_type[6] << ", halt " << s.by_type[7] << "\n";
     std::cout << "rows agreeing         " << s.rows_agreed << " / " << s.rows_scored << " ("
               << percent(s.rows_agreed, s.rows_scored) << ")\n";
-    std::cout << "  before divergence   " << s.rows_agreed_before_divergence;
-    if (s.first_divergent_line) {
-        std::cout << " (first disagreement on line " << *s.first_divergent_line << ")";
-    }
+    std::cout << "  before any problem  " << s.rows_agreed_before_divergence;
+    if (s.first_problem_line) std::cout << " (first problem on line " << *s.first_problem_line << ")";
+    if (s.first_divergent_line) std::cout << ", first row disagreeing on line " << *s.first_divergent_line;
     std::cout << "\n";
     const std::uint64_t verifiable = s.executions_agreed + s.executions_wrong;
     std::cout << "executions agreeing   " << s.executions_agreed << " / " << verifiable << " ("
@@ -97,8 +97,12 @@ int main(int argc, char** argv) {
     if (s.first_wrong_fill_line) std::cout << ", first wrong fill on line " << *s.first_wrong_fill_line;
     std::cout << "\n";
     std::cout << "  unverifiable        " << s.executions_unverifiable << " (orders from before the file)\n";
-    std::cout << "skipped               outside known depth " << s.outside_known_depth << ", stale "
-              << s.stale_after_wrong_fill << ", crossing submits " << s.crossing_submits_skipped << "\n";
+    std::cout << "  not checked         no history " << s.executions_unobservable << ", contradicted "
+              << s.executions_contradicted << ", stale " << s.executions_stale << ", refused "
+              << s.executions_rejected << ", in message 1 " << s.executions_in_first_message << "\n";
+    std::cout << "cancels skipped       no history " << s.outside_known_depth << ", contradicted " << s.contradicted
+              << ", stale " << s.stale << "\n";
+    std::cout << "crossing submits      " << s.crossing_submits_skipped << " skipped\n";
     std::cout << "inconsistent sizes    " << s.inconsistent << "\n";
     std::cout << "venue rejects         " << s.venue_rejects;
     for (const auto& [reason, n] : s.rejects_by_reason) std::cout << ", " << to_string(reason) << " " << n;
@@ -113,7 +117,6 @@ int main(int argc, char** argv) {
                   << " messages/s (wall clock, parsing and checking included)\n";
     }
 
-    const bool full = s.rows_agreed == s.rows_scored && s.executions_wrong == 0;
-    if (expect_full && !full) return 4;
+    if (expect_full && !fully_agreed(s)) return 4;
     return 0;
 }
