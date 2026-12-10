@@ -69,4 +69,4 @@ seed 42, 1000000 events after 100000 warmup, 5 repeats
    all                1000000     86.6 [72.8-95.8]     70.0 [61.0-70.0]       111 [90.0-201]        361 [221-371]       903 [755-1039]   11519 [2607-12479] 100758 [67365-156622]
    throughput: 17478712 calls/s [17199362-17976483]
 
-wrote /home/aditya/linux-gcc.json
+wrote bench/results/wsl-gcc.json

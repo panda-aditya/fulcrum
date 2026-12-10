@@ -3,7 +3,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/panda-aditya/fulcrum/ci.yml?branch=main&label=CI&logo=github)](https://github.com/panda-aditya/fulcrum/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An order and execution simulator in C++20: a price-time priority limit order book, a matching engine, pre-trade risk controls with position and loss limits, and exact position and P&L keeping, all behind one deterministic venue API.
+An order and execution simulator in C++20: a price-time priority limit order book, a matching engine, pre-trade risk controls with position and loss limits, and exact position and P&L keeping, all behind one deterministic venue API. It replays recorded Nasdaq order-level data through that venue and checks its book against the real one after every message, and it puts the same risk checks and position keeping in front of a real broker's paper-trading API.
 
 It is built to be measured rather than claimed. Every message carries a simulated timestamp, and the venue's state is a pure function of the messages it receives, so any session can be replayed bit for bit. A 20,000-event, 8-account stress test checks the risk and accounting invariants after every single event.
 
@@ -26,7 +26,7 @@ All six phases are complete: the order book, the matching engine, pre-trade risk
 
 Also:
 
-* **330 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
+* **339 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, the stress and determinism tests described below, and fault-injection tests that make memory allocations fail to check the order book is left exactly as it was.
 * **CI on every push.** A plain GCC build, an AddressSanitizer + UndefinedBehaviorSanitizer build and an MSVC build on Windows, and all three must pass.
 
 ## What the venue looks like
@@ -143,7 +143,13 @@ flowchart LR
 
 ## Build
 
-Requires a C++20 compiler and CMake 3.16 or later.
+Requires a C++20 compiler and CMake 3.16 or later. Configuring downloads GoogleTest (for the tests) and nlohmann/json (for the broker adapter), so the first configure needs network access.
+
+This builds the library, the tests and three programs:
+
+* `fulcrum_demo`, a walkthrough of the book, the engine and the venue
+* `fulcrum_replay`, which replays LOBSTER files (see [Market data replay](#market-data-replay))
+* `fulcrum_paper`, the paper-trading smoke run (see [Broker adapter](#broker-adapter)). It is built only when libcurl is found, for example from `libcurl4-openssl-dev` on Ubuntu. `-DFULCRUM_BUILD_BROKER=OFF` leaves the broker adapter out entirely.
 
 ```bash
 cmake -S . -B build
@@ -253,7 +259,7 @@ It is built to fail closed:
 * **Every input and every gateway call and answer is journalled** before the adapter acts on it. A journal write that fails stops the order. Replaying a journal against the recorded answers reproduces the same state, which the tests check with the journal cut after each entry of a submit and of a poll.
 * **Only limit orders,** day or IOC. Market and fill-or-kill orders are refused. Replace is cancel-then-new, sent only once the broker confirms the original is done, sized so the whole chain never fills more than asked.
 
-The adapter is tested against a scripted fake broker, including lost answers, failed fill reads, external fills, torn journals and paging edge cases. Astra reviewed the plan and five rounds of the code.
+The adapter is tested against a scripted fake broker, including lost answers, failed fill reads, external fills, torn journals and paging edge cases.
 
 ### Paper-trading smoke run
 
