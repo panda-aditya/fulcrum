@@ -48,6 +48,7 @@ if(FULCRUM_BUILD_BROKER)
         nlohmann_json
         URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
         URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(nlohmann_json)
 
@@ -56,6 +57,7 @@ if(FULCRUM_BUILD_BROKER)
         src/broker/json_exact.cpp
         src/broker/http_transport.cpp
         src/broker/alpaca_messages.cpp
+        src/broker/broker_adapter.cpp
     )
     target_link_libraries(fulcrum_broker PUBLIC fulcrum_core nlohmann_json::nlohmann_json)
 

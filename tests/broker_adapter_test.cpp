@@ -1,0 +1,461 @@
+#include "fulcrum/broker/broker_adapter.hpp"
+
+#include "broker_fakes.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <limits>
+
+namespace fulcrum::broker {
+namespace {
+
+using testing::FakeBroker;
+using Status = BrokerAdapter::SubmitOutcome::Status;
+using State = BrokerAdapter::OrderState;
+
+constexpr Price kDollar = 10'000; // ticks
+constexpr Price k100 = 100 * kDollar;
+
+RiskLimits limits() {
+    RiskLimits l;
+    l.max_order_quantity = 1'000;
+    l.max_order_notional = std::int64_t{1} << 50;
+    l.max_long = 100;
+    l.max_short = 100;
+    l.price_band_ticks = 10 * kDollar;
+    l.max_orders_per_window = 1'000;
+    l.rate_window = 1'000'000'000;
+    l.max_loss = std::int64_t{1} << 40;
+    return l;
+}
+
+AdapterConfig config(RiskLimits l = limits()) {
+    AdapterConfig c;
+    c.symbol = "SPY";
+    c.max_abs_price = 100'000 * kDollar;
+    c.limits = l;
+    return c;
+}
+
+bool contains(const std::vector<std::string>& log, const std::string& prefix) {
+    return std::any_of(log.begin(), log.end(), [&](const std::string& s) { return s.rfind(prefix, 0) == 0; });
+}
+
+std::size_t count_prefix(const std::vector<std::string>& log, const std::string& prefix) {
+    return static_cast<std::size_t>(
+        std::count_if(log.begin(), log.end(), [&](const std::string& s) { return s.rfind(prefix, 0) == 0; }));
+}
+
+// A started adapter with a $99.99 / $100.01 quote.
+struct BrokerAdapterTest : ::testing::Test {
+    FakeBroker broker;
+    std::unique_ptr<BrokerAdapter> adapter;
+    Timestamp t = 1'000;
+
+    void SetUp() override { make(limits()); }
+
+    void make(RiskLimits l) {
+        adapter = std::make_unique<BrokerAdapter>(config(l), broker);
+        ASSERT_TRUE(adapter->start(tick())) << adapter->start_failure();
+        adapter->update_quote(k100 - 100, k100 + 100, tick());
+    }
+    Timestamp tick() { return t += 10; }
+
+    BrokerAdapter::SubmitOutcome buy(OrderId id, Quantity qty, Price price = k100) {
+        return adapter->submit(id, Side::Buy, OrderType::Limit, price, qty, TimeInForce::GTC, tick());
+    }
+    BrokerAdapter::SubmitOutcome sell(OrderId id, Quantity qty, Price price = k100) {
+        return adapter->submit(id, Side::Sell, OrderType::Limit, price, qty, TimeInForce::GTC, tick());
+    }
+    void poll() { adapter->poll(tick()); }
+    const BrokerAdapter::TrackedOrder& order(OrderId id) { return *adapter->find(id); }
+};
+
+// ------------------------------------------------------------- config, start
+
+TEST(BrokerAdapterConfig, RejectsBadBounds) {
+    FakeBroker broker;
+    AdapterConfig c = config();
+    c.max_abs_price = 0;
+    EXPECT_THROW(BrokerAdapter(c, broker), std::invalid_argument);
+    c = config();
+    c.limits.max_long = (std::int64_t{1} << 31) + 1;
+    EXPECT_THROW(BrokerAdapter(c, broker), std::invalid_argument);
+    c = config();
+    c.max_abs_price = std::numeric_limits<std::int64_t>::max() / 4;
+    EXPECT_THROW(BrokerAdapter(c, broker), std::invalid_argument); // 100 shares x that price overflows the bound
+    c = config();
+    c.limits.max_loss = 0;
+    EXPECT_THROW(BrokerAdapter(c, broker), std::invalid_argument);
+}
+
+TEST(BrokerAdapterStart, RefusesUnlessFlatWithNoOpenOrders) {
+    FakeBroker broker;
+    broker.extra_position = 90; // 90 SPY already held
+    BrokerAdapter a(config(), broker);
+    EXPECT_FALSE(a.start(1));
+    EXPECT_NE(a.start_failure().find("position 90"), std::string::npos);
+    EXPECT_EQ(a.submit(1, Side::Buy, OrderType::Limit, k100, 20, TimeInForce::GTC, 2).refusal, Refusal::NotStarted);
+    EXPECT_FALSE(contains(broker.log, "submit"));
+
+    broker.extra_position = 0;
+    broker.extra_open_orders = 1;
+    EXPECT_FALSE(a.start(3));
+    broker.extra_open_orders = 0;
+    broker.baseline_down = true;
+    EXPECT_FALSE(a.start(4));
+    broker.baseline_down = false;
+    EXPECT_TRUE(a.start(5));
+}
+
+TEST(BrokerAdapterStart, OlderFillsAreNotBooked) {
+    FakeBroker broker;
+    broker.foreign_fill("AAPL", Side::Buy, 5, 150 * kDollar); // history from before this session
+    BrokerAdapter a(config(), broker);
+    ASSERT_TRUE(a.start(1));
+    EXPECT_EQ(a.state().fill_cursor, "a000001");
+    a.poll(2);
+    EXPECT_EQ(a.state().fills_applied, 0u);
+}
+
+// ------------------------------------------------------------- refusals, risk
+
+TEST_F(BrokerAdapterTest, LocalRefusalsNeverReachTheBroker) {
+    EXPECT_EQ(adapter->submit(1, Side::Buy, OrderType::Market, 0, 1, TimeInForce::GTC, tick()).refusal,
+              Refusal::MarketOrder);
+    EXPECT_EQ(adapter->submit(2, Side::Buy, OrderType::Limit, k100, 1, TimeInForce::FOK, tick()).refusal,
+              Refusal::FillOrKill);
+    EXPECT_EQ(buy(3, 1, k100 + 50).refusal, Refusal::IllegalPrice); // $100.005
+    EXPECT_EQ(buy(4, 0).refusal, Refusal::ZeroQuantity);
+    EXPECT_EQ(buy(5, 1).status, Status::Sent);
+    EXPECT_EQ(buy(5, 1).refusal, Refusal::DuplicateId);
+    EXPECT_EQ(count_prefix(broker.log, "submit"), 1u);
+}
+
+TEST_F(BrokerAdapterTest, SubPennyLimitBelowOneDollar) {
+    adapter->update_quote(9'990, 10'010, tick()); // $0.999 / $1.001
+    EXPECT_EQ(buy(1, 1, 9'999).status, Status::Sent); // $0.9999 is legal
+    EXPECT_EQ(buy(2, 1, 10'001).refusal, Refusal::IllegalPrice); // $1.0001 is not
+}
+
+TEST_F(BrokerAdapterTest, RiskRejectsNeverReachTheBroker) {
+    EXPECT_EQ(buy(1, 101).risk_reason, RejectReason::PositionLimit);
+    EXPECT_EQ(buy(2, 1, k100 + 11 * kDollar).risk_reason, RejectReason::PriceBand);
+    EXPECT_EQ(buy(3, 1, config().max_abs_price + kDollar).risk_reason, RejectReason::PriceOutOfRange);
+    EXPECT_FALSE(contains(broker.log, "submit"));
+}
+
+TEST(BrokerAdapterRisk, NoReferenceWithoutQuoteOrFill) {
+    FakeBroker broker;
+    BrokerAdapter a(config(), broker);
+    ASSERT_TRUE(a.start(1));
+    EXPECT_EQ(a.submit(1, Side::Buy, OrderType::Limit, k100, 1, TimeInForce::GTC, 2).risk_reason,
+              RejectReason::NoReferencePrice);
+}
+
+// ------------------------------------------------------------- fills
+
+TEST_F(BrokerAdapterTest, PartialThenFullFillsUpdatePositionAndRelease) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    EXPECT_EQ(adapter->state().open_buy, 10u);
+    broker.execute("fulcrum-1", 4, k100);
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 4);
+    EXPECT_EQ(adapter->state().open_buy, 6u);
+    EXPECT_EQ(order(1).state, State::Working);
+    broker.execute("fulcrum-1", 6, k100 - 100);
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 10);
+    EXPECT_EQ(adapter->positions().cost_basis(1), 4 * k100 + 6 * (k100 - 100));
+    EXPECT_EQ(adapter->state().open_buy, 0u);
+    EXPECT_EQ(order(1).state, State::Done);
+
+    // Close at a profit: realized P&L in tick·share units.
+    ASSERT_EQ(sell(2, 10, k100 + 100).status, Status::Sent);
+    broker.execute("fulcrum-2", 10, k100 + 100);
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 0);
+    EXPECT_EQ(adapter->positions().realized_pnl(1), 4 * 100 + 6 * 200);
+}
+
+TEST_F(BrokerAdapterTest, RepeatedPollsAndResentFillsBookOnce) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 10, k100);
+    poll();
+    poll();
+    broker.ignore_cursor = true; // the feed resends everything
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 10);
+    EXPECT_EQ(adapter->state().fills_applied, 1u);
+}
+
+TEST_F(BrokerAdapterTest, StatusAheadOfFillsKeepsTheDifferenceReserved) {
+    ASSERT_EQ(buy(1, 100).status, Status::Sent);
+    broker.execute("fulcrum-1", 100, k100, /*publish=*/false); // status says filled, feed has nothing
+    poll();
+    EXPECT_TRUE(order(1).broker_terminal);
+    EXPECT_EQ(order(1).booked, 0u);
+    EXPECT_EQ(adapter->state().open_buy, 100u);
+    // Releasing it here would let this through: position 0 + open 0 + 1 <= 100.
+    EXPECT_EQ(buy(2, 1).risk_reason, RejectReason::PositionLimit);
+
+    broker.publish_pending();
+    poll();
+    EXPECT_EQ(order(1).state, State::Done);
+    EXPECT_EQ(adapter->positions().position(1), 100);
+    EXPECT_EQ(buy(3, 1).risk_reason, RejectReason::PositionLimit);
+}
+
+TEST_F(BrokerAdapterTest, CanceledAfterPartialFillReservesTheUnbookedPart) {
+    ASSERT_EQ(buy(1, 100).status, Status::Sent);
+    broker.execute("fulcrum-1", 40, k100, /*publish=*/false);
+    broker.set_status("fulcrum-1", BrokerOrderStatus::Canceled);
+    poll();
+    EXPECT_EQ(order(1).broker_filled, 40u);
+    EXPECT_EQ(adapter->state().open_buy, 40u);
+    EXPECT_EQ(buy(2, 61).risk_reason, RejectReason::PositionLimit);
+    EXPECT_EQ(buy(3, 60).status, Status::Sent);
+    broker.publish_pending();
+    poll();
+    EXPECT_EQ(order(1).state, State::Done);
+    EXPECT_EQ(adapter->positions().position(1), 40);
+}
+
+TEST_F(BrokerAdapterTest, FillsApplyInTheBrokersOrderAcrossPages) {
+    broker.page_size = 2;
+    make(limits()); // restart with the smaller pages
+    ASSERT_EQ(buy(1, 50).status, Status::Sent);
+    ASSERT_EQ(sell(2, 50, k100 - 100).status, Status::Sent);
+    // Same instant at the broker; the activity ids give the order.
+    broker.execute("fulcrum-1", 30, k100);
+    broker.execute("fulcrum-2", 20, k100 - 100);
+    broker.execute("fulcrum-1", 20, k100 - 200);
+    broker.execute("fulcrum-2", 30, k100 - 300);
+    poll(); // two full pages, then an empty one
+
+    PositionKeeper expected;
+    expected.apply_fill(1, Side::Buy, k100, 30);
+    expected.apply_fill(1, Side::Sell, k100 - 100, 20);
+    expected.apply_fill(1, Side::Buy, k100 - 200, 20);
+    expected.apply_fill(1, Side::Sell, k100 - 300, 30);
+    EXPECT_EQ(adapter->positions().position(1), expected.position(1));
+    EXPECT_EQ(adapter->positions().realized_pnl(1), expected.realized_pnl(1));
+    EXPECT_EQ(adapter->positions().cost_basis(1), expected.cost_basis(1));
+    EXPECT_EQ(adapter->state().fill_cursor, broker.feed.back().activity_id);
+    EXPECT_GE(count_prefix(broker.log, "fills_after"), 3u);
+}
+
+TEST_F(BrokerAdapterTest, FeedOutageResumesFromTheCursor) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 3, k100);
+    poll();
+    const std::string cursor = adapter->state().fill_cursor;
+    broker.feed_down = true;
+    broker.execute("fulcrum-1", 7, k100);
+    poll();
+    EXPECT_EQ(adapter->state().fill_cursor, cursor);
+    EXPECT_EQ(adapter->positions().position(1), 3);
+    broker.feed_down = false;
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 10);
+    EXPECT_TRUE(contains(broker.log, "fills_after " + cursor));
+}
+
+// ------------------------------------------------------------- ambiguous submits
+
+TEST_F(BrokerAdapterTest, LostAnswerStaysReservedUntilLookupSettlesIt) {
+    broker.submit_modes = {FakeBroker::SubmitMode::AcceptButLoseAnswer};
+    EXPECT_EQ(buy(1, 100).status, Status::Ambiguous);
+    EXPECT_EQ(order(1).state, State::Unknown);
+    EXPECT_EQ(adapter->state().open_buy, 100u);
+
+    broker.lookup_down = true;
+    EXPECT_EQ(buy(2, 1).refusal, Refusal::Unreconciled);
+    broker.lookup_down = false;
+    // The lookup finds it live, so the second 100 would breach the limit.
+    EXPECT_EQ(buy(3, 1).risk_reason, RejectReason::PositionLimit);
+    EXPECT_EQ(order(1).state, State::Working);
+    EXPECT_EQ(order(1).broker_order_id, "b1");
+    EXPECT_EQ(count_prefix(broker.log, "submit"), 1u);
+}
+
+TEST_F(BrokerAdapterTest, LostRequestIsReleasedOnceTheBrokerSaysItNeverArrived) {
+    broker.submit_modes = {FakeBroker::SubmitMode::LoseRequest};
+    EXPECT_EQ(buy(1, 100).status, Status::Ambiguous);
+    EXPECT_EQ(buy(2, 100).status, Status::Sent);
+    EXPECT_EQ(order(1).state, State::Rejected);
+}
+
+TEST_F(BrokerAdapterTest, FillForAnUnsettledSubmitWaits) {
+    broker.submit_modes = {FakeBroker::SubmitMode::AcceptButLoseAnswer};
+    ASSERT_EQ(buy(1, 10).status, Status::Ambiguous);
+    broker.execute("fulcrum-1", 10, k100);
+    broker.lookup_down = true;
+    poll();
+    EXPECT_EQ(adapter->state().fills_applied, 0u);
+    EXPECT_TRUE(adapter->state().unexplained_fills.empty());
+    broker.lookup_down = false;
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 10);
+    EXPECT_TRUE(adapter->state().unexplained_fills.empty());
+    EXPECT_FALSE(adapter->state().kill_switch);
+}
+
+TEST_F(BrokerAdapterTest, BrokerRejectReleases) {
+    broker.submit_modes = {FakeBroker::SubmitMode::Reject};
+    const auto r = buy(1, 100);
+    EXPECT_EQ(r.status, Status::BrokerRejected);
+    EXPECT_EQ(r.broker_message, "insufficient buying power");
+    EXPECT_EQ(adapter->state().open_buy, 0u);
+}
+
+// ------------------------------------------------------------- unexplained, kill, loss, halt
+
+TEST_F(BrokerAdapterTest, UnexplainedFillIsBookedAndEngagesTheKillSwitch) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.foreign_fill("AAPL", Side::Buy, 5, 150 * kDollar); // other symbol: ignored
+    broker.foreign_fill("SPY", Side::Sell, 3, k100);
+    poll();
+    const auto s = adapter->state();
+    EXPECT_EQ(s.position, -3);
+    ASSERT_EQ(s.unexplained_fills.size(), 1u);
+    EXPECT_EQ(s.unexplained_fills[0].symbol, "SPY");
+    EXPECT_TRUE(s.kill_switch);
+    EXPECT_TRUE(contains(broker.log, "cancel b1"));
+    EXPECT_EQ(buy(2, 1).risk_reason, RejectReason::KillSwitch);
+}
+
+TEST_F(BrokerAdapterTest, OverfillOfAnOrderIsUnexplained) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 12, k100);
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 12);
+    EXPECT_EQ(adapter->state().unexplained_fills.size(), 1u);
+    EXPECT_TRUE(adapter->state().kill_switch);
+}
+
+TEST_F(BrokerAdapterTest, KillSwitchCancelsLiveOrdersAndDropsHeldReplacements) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    ASSERT_EQ(buy(2, 10, k100 - 100).status, Status::Sent);
+    broker.cancel_down = true; // so the replacement stays held
+    ASSERT_EQ(adapter->replace(2, 3, k100 - 200, 10, tick()).status, Status::Queued);
+    EXPECT_EQ(order(3).state, State::AwaitingOriginal);
+    broker.cancel_down = false;
+    adapter->engage_kill_switch(tick());
+    EXPECT_EQ(order(3).state, State::NotSent);
+    EXPECT_TRUE(contains(broker.log, "cancel b1"));
+    EXPECT_TRUE(contains(broker.log, "cancel b2"));
+    EXPECT_EQ(buy(4, 1).risk_reason, RejectReason::KillSwitch);
+    poll();
+    EXPECT_EQ(order(1).state, State::Done);
+    EXPECT_EQ(order(2).state, State::Done);
+    EXPECT_FALSE(contains(broker.log, "submit fulcrum-3"));
+    adapter->disengage_kill_switch(tick());
+    EXPECT_EQ(buy(5, 1).status, Status::Sent);
+}
+
+TEST_F(BrokerAdapterTest, LossLimitEngagesTheKillSwitch) {
+    RiskLimits l = limits();
+    l.max_loss = 50 * kDollar; // $50, in tick·share units
+    make(l);
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    ASSERT_EQ(sell(2, 1, k100 - 6 * kDollar).status, Status::Sent);
+    ASSERT_EQ(buy(3, 1, k100 - 6 * kDollar).status, Status::Sent);
+    broker.execute("fulcrum-1", 10, k100);
+    poll();
+    EXPECT_FALSE(adapter->state().kill_switch);
+    broker.execute("fulcrum-2", 1, k100 - 6 * kDollar); // -$6 realized, 9 long marked at $94: -$60
+    poll();
+    EXPECT_TRUE(adapter->state().kill_switch);
+    EXPECT_TRUE(contains(broker.log, "cancel b3"));
+}
+
+TEST_F(BrokerAdapterTest, UnrepresentableFillHaltsButCancelsStillGo) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    ASSERT_EQ(buy(2, 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 1, config().max_abs_price + 1); // outside the bound
+    broker.execute("fulcrum-1", 1, k100);                      // after a halt: kept, not booked
+    poll();
+    const auto s = adapter->state();
+    EXPECT_TRUE(s.halted);
+    EXPECT_EQ(s.unbooked_fills.size(), 2u);
+    EXPECT_EQ(s.position, 0);
+    EXPECT_EQ(buy(3, 1).refusal, Refusal::Halted);
+    EXPECT_TRUE(adapter->cancel(2, tick()));
+    EXPECT_TRUE(contains(broker.log, "cancel b2"));
+}
+
+TEST_F(BrokerAdapterTest, PositionKeeperOverflowHalts) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    // A broker report no real fill could produce: the cost basis overflows.
+    broker.foreign_fill("SPY", Side::Buy, std::uint64_t{1} << 62, k100);
+    poll();
+    EXPECT_TRUE(adapter->halted());
+    EXPECT_EQ(adapter->state().position, 0);
+    EXPECT_EQ(adapter->state().unbooked_fills.size(), 1u);
+}
+
+// ------------------------------------------------------------- replace
+
+TEST_F(BrokerAdapterTest, ReplaceIsCancelThenNewWithBothReserved) {
+    ASSERT_EQ(buy(1, 10, k100 - 100).status, Status::Sent);
+    broker.cancel_down = true;
+    ASSERT_EQ(adapter->replace(1, 2, k100 - 200, 30, tick()).status, Status::Queued);
+    EXPECT_EQ(adapter->state().open_buy, 40u);
+    EXPECT_EQ(count_prefix(broker.log, "submit"), 1u);
+    EXPECT_EQ(buy(3, 61).risk_reason, RejectReason::PositionLimit);
+
+    broker.cancel_down = false;
+    poll(); // cancel goes out; this broker cancels at once
+    poll(); // the status shows canceled: the replacement goes
+    EXPECT_EQ(order(1).state, State::Done);
+    EXPECT_EQ(order(2).state, State::Working);
+    EXPECT_TRUE(contains(broker.log, "submit fulcrum-2 buy 30 @" + std::to_string(k100 - 200)));
+    EXPECT_EQ(adapter->state().open_buy, 30u);
+}
+
+TEST_F(BrokerAdapterTest, ReplaceAfterPartialFillSendsTheRemainder) {
+    ASSERT_EQ(buy(1, 10, k100 - 100).status, Status::Sent);
+    broker.execute("fulcrum-1", 4, k100 - 100);
+    poll();
+    ASSERT_EQ(adapter->replace(1, 2, k100 - 200, 10, tick()).status, Status::Queued);
+    poll();
+    EXPECT_TRUE(contains(broker.log, "submit fulcrum-2 buy 6 @"));
+    EXPECT_EQ(adapter->state().open_buy, 6u);
+}
+
+TEST_F(BrokerAdapterTest, FillAfterCancelRequestedIsBookedAndDropsTheReplacement) {
+    ASSERT_EQ(buy(1, 10, k100 - 100).status, Status::Sent);
+    broker.cancel_down = true;
+    ASSERT_EQ(adapter->replace(1, 2, k100 - 200, 10, tick()).status, Status::Queued);
+    broker.execute("fulcrum-1", 10, k100 - 100); // fills before the cancel lands
+    broker.cancel_down = false;
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), 10);
+    EXPECT_EQ(order(1).state, State::Done);
+    EXPECT_EQ(order(2).state, State::NotSent);
+    EXPECT_FALSE(contains(broker.log, "submit fulcrum-2"));
+}
+
+TEST_F(BrokerAdapterTest, ReplaceOfADeadOrderIsRefused) {
+    EXPECT_EQ(adapter->replace(9, 10, k100, 1, tick()).refusal, Refusal::UnknownOrder);
+    ASSERT_EQ(buy(1, 1).status, Status::Sent);
+    ASSERT_TRUE(adapter->cancel(1, tick()));
+    EXPECT_EQ(adapter->replace(1, 2, k100, 1, tick()).refusal, Refusal::UnknownOrder);
+}
+
+// ------------------------------------------------------------- inputs
+
+TEST_F(BrokerAdapterTest, TimeMustNotGoBackwards) {
+    EXPECT_THROW(adapter->poll(t - 1), std::invalid_argument);
+}
+
+TEST_F(BrokerAdapterTest, QuoteValidation) {
+    EXPECT_THROW(adapter->update_quote(k100, k100, tick()), std::invalid_argument);
+    EXPECT_THROW(adapter->update_quote(0, k100, tick()), std::invalid_argument);
+    EXPECT_THROW(adapter->update_quote(k100, config().max_abs_price + 1, tick()), std::invalid_argument);
+}
+
+} // namespace
+} // namespace fulcrum::broker

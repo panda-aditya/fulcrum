@@ -109,10 +109,13 @@ struct Baseline {
     Outcome outcome = Outcome::Ambiguous;
     std::int64_t position = 0;  // signed shares
     std::size_t open_orders = 0; // orders for the symbol that can still fill
+    std::string last_fill_id;    // the account's newest fill activity, empty if none
 
     bool operator==(const Baseline&) const = default;
 };
 
+// Implementations must not throw: anything that goes wrong is an answer,
+// usually Ambiguous.
 class BrokerGateway {
 public:
     virtual ~BrokerGateway() = default;
@@ -123,7 +126,7 @@ public:
     virtual CancelResponse cancel(const std::string& broker_order_id) = 0;
     virtual LookupResponse lookup(const std::string& client_order_id) = 0;
     // Fills after the activity `after_activity_id` (from the start when
-    // empty), oldest first, one page.
+    // empty), oldest first, one page. Every symbol on the account.
     virtual FillPage fills_after(const std::string& after_activity_id) = 0;
     virtual Baseline baseline(const std::string& symbol) = 0;
 };
