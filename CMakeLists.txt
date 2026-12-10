@@ -60,6 +60,7 @@ if(FULCRUM_BUILD_BROKER)
         src/broker/broker_adapter.cpp
         src/broker/journal.cpp
         src/broker/alpaca_gateway.cpp
+        src/broker/smoke_session.cpp
     )
     target_link_libraries(fulcrum_broker PUBLIC fulcrum_core nlohmann_json::nlohmann_json)
 
@@ -71,6 +72,8 @@ if(FULCRUM_BUILD_BROKER)
         message(STATUS "fulcrum: libcurl found, building the curl transport and fulcrum_paper")
         add_library(fulcrum_broker_curl src/broker/curl_transport.cpp)
         target_link_libraries(fulcrum_broker_curl PUBLIC fulcrum_broker CURL::libcurl)
+        add_executable(fulcrum_paper apps/paper.cpp)
+        target_link_libraries(fulcrum_paper PRIVATE fulcrum_broker_curl)
     else()
         message(STATUS "fulcrum: libcurl not found, skipping the curl transport and fulcrum_paper")
     endif()
