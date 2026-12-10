@@ -22,11 +22,11 @@ All six phases are complete: the order book, the matching engine, pre-trade risk
 | `Venue` | Runs risk, matching and positions together: submit, cancel and replace with simulated timestamps; market-order protection; manual and loss-triggered kill switches |
 | `broker::BrokerAdapter` | The same `RiskEngine` and `PositionKeeper` in front of a real broker: limit orders, cancel-then-new replace, fills booked once each in the broker's order, a journal that rebuilds the adapter after a restart |
 | `OrderGenerator` | Seeded, deterministic Poisson order flow across many accounts, for stress tests and benchmarks |
-| `lobster::Replayer` | Replays LOBSTER (Nasdaq order-level) data through the venue and checks the book against LOBSTER's own snapshots after every message |
+| `lobster::Replayer` | Replays LOBSTER (Nasdaq order-level) data through the venue and checks the book against LOBSTER's own snapshots after every message; on LOBSTER's free samples, 98–99.8% of fills on AAPL, AMZN and GOOG hit the order Nasdaq filled |
 
 Also:
 
-* **339 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, the stress and determinism tests described below, and fault-injection tests that make memory allocations fail to check the order book is left exactly as it was.
+* **356 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, the stress and determinism tests described below, and fault-injection tests that make memory allocations fail to check the order book is left exactly as it was.
 * **CI on every push.** A plain GCC build, an AddressSanitizer + UndefinedBehaviorSanitizer build and an MSVC build on Windows, and all three must pass.
 
 ## What the venue looks like
@@ -228,24 +228,53 @@ The full tables, the build and machine details, the paired before/after runs, th
 
 * **Executions are matched, not copied.** Each visible execution becomes an immediate-or-cancel order from a separate account at the execution price and size, so the matching engine decides which resting order fills. It counts as agreeing only when that is the order LOBSTER names, at its price and size.
 * **Partial cancels keep their place in the queue,** as they do on Nasdaq, through `Venue::reduce`. With `replace` instead, which sends the order to the back, row agreement on the generated fixture falls from 100% to 16%.
-* **Orders from before the file are anonymous.** LOBSTER files start mid-session, so the first orderbook row becomes one anonymous order per level. Fills against those are reported as unverifiable, never as agreeing, because their real identity isn't in the data.
-* **Divergence is reported, not hidden.** The output gives the first row that disagrees and the first wrong fill, and counts everything it skipped: events for orders deeper than the file shows, events for orders a wrong fill already removed, submits that would cross, and venue rejects.
-* **Integers end to end.** Times are parsed from the text into nanoseconds and prices stay in LOBSTER's units (dollars × 10,000), so nothing passes through a float. The replay hash uses an explicit little-endian encoding, and one pinned value must hold on MSVC and on GCC in CI.
+* **Orders from before the file are anonymous.** LOBSTER files start mid-session, so the first orderbook row becomes anonymous liquidity at each level. Fills against it are reported as unverifiable, never as agreeing, because the real identity of those orders isn't in the data.
+* **The file only shows N levels, and so do its messages.** A LOBSTER file of N levels leaves out every message priced beyond the N-th level at the time. Applying that rule to LOBSTER's 50-level AAPL sample gives its 10-level sample back, line for line (72,928 of 72,928 in the first hour). So when a price comes into view, its depth is set from the orderbook row: anonymous liquidity is added at the back, or quantity is taken from the back of the queue for orders cancelled out of sight. When a later event shows a guess took from the wrong order, it is corrected from the back of the queue. Each of these is counted.
+* **The fills of one sweep are judged together.** LOBSTER doesn't always list the fills from one marketable order in queue order. Fills at the same nanosecond against the same side still go through the engine one at a time, so the book is checked after each, but they agree when the sweep as a whole filled exactly the orders and sizes the file names.
+* **Queue order follows Nasdaq's order numbers.** Orders entered before the open reach the file as new submits in its first seconds, behind orders with higher reference numbers that they are really ahead of. The replay cancels those later orders and resubmits them behind, so the venue sees Nasdaq's queue order while its own priority stays arrival order.
+* **Divergence is reported, not hidden.** The output gives the first row that disagrees and the first wrong fill, and counts everything it skipped or guessed. With `--repair`, a row that disagrees is counted and the book is then set to it, so one wrong guess doesn't carry through the rest of the day and every message is judged from the real book.
+* **Integers end to end.** Times are parsed from the text into nanoseconds (LOBSTER sometimes prints more than nine decimals; those are rounded to the nearest nanosecond) and prices stay in LOBSTER's units (dollars × 10,000), so nothing passes through a float. The replay hash uses an explicit little-endian encoding, and the pinned values must hold on MSVC and on GCC in CI.
 
-On the two fixtures in `tests/data/lobster/`:
+On the fixtures in `tests/data/lobster/`:
 
 | Fixture | Messages | Rows agreeing | Executions agreeing | Unverifiable |
 |---|---|---|---|---|
 | hand-written, every message type, each row worked out by hand | 21 | 20 / 20 | 4 / 4 | 3 |
 | generated by `tools/gen_lobster_fixture.py` from its own Python book | 3,000 | 2,999 / 2,999 | 639 / 639 | 30 |
+| the same stream with what a 5-level LOBSTER file leaves out left out (`--windowed`) | 2,191 | 2,190 / 2,190 | 639 / 639 | 30 |
 
-There are no numbers from real data here yet. LOBSTER's free sample files are only available after accepting their terms on [lobsterdata.com](https://lobsterdata.com), so they aren't in the repository. To run one, download a sample (for example AAPL, 2012-06-21, 10 levels), unzip it, then:
+Ten more windowed streams (other seeds, 1 to 10 levels, up to 20,000 messages) also agree on every row and execution.
+
+### On real data
+
+LOBSTER's free samples ([lobsterdata.com](https://lobsterdata.com/info/DataSamples.php)) cover 2012-06-21: five stocks for the full day at 10 levels, and AAPL, MSFT and SPY for the first hour at 50 levels. They aren't in the repository. Replayed on GCC 15 (Release):
+
+| Sample | Messages | Strict: rows agreeing | Strict: best bid and ask | Strict: fills agreeing | Repair: rows disagreeing | Repair: fills agreeing |
+|---|---|---|---|---|---|---|
+| AAPL, 10 levels | 400,391 | 95.4% | 98.1% | 96.6% | 33 | 98.0% |
+| AMZN, 10 levels | 269,748 | 87.8% | 93.2% | 94.5% | 36 | 98.7% |
+| GOOG, 10 levels | 147,916 | 91.1% | 95.7% | 96.5% | 23 | 99.2% |
+| INTC, 10 levels | 624,040 | 1.0% | 30.6% | 72.3% | 277 | 92.5% |
+| MSFT, 10 levels | 668,765 | 1.9% | 39.6% | 83.0% | 218 | 93.9% |
+| AAPL, 50 levels, first hour | 91,997 | 84.7% | 95.4% | 98.3% | 6 | 99.8% |
+| MSFT, 50 levels, first hour | 141,507 | 0.6% | 53.7% | 87.9% | 87 | 96.0% |
+| SPY, 50 levels, first hour | 1,154,737 | 0.0% | 20.1% | 65.0% | 1,401 | 93.0% |
+
+Strict runs on its own book from the first row to the end, so one wrong guess stays until the price it sits at leaves view. Repair judges each message from the real book: across the eight files, between 1 in 15,000 messages (AAPL, 50 levels) and 1 in 820 (SPY) leaves a book that disagrees. Fills agreeing counts fills against orders the replay knows; fills against anonymous liquidity are reported separately.
+
+What still disagrees comes from things the files can't settle:
+
+* **Queue position of anonymous liquidity.** INTC ($27.50), MSFT ($31) and SPY ($136) trade at a one-cent tick with deep queues: their best levels hold thousands of shares from before the file or from out of view, in an order the data doesn't give. A fill that LOBSTER names inside that liquidity can land on a different order here. AAPL ($586), AMZN ($224) and GOOG ($580) have short queues and agree most.
+* **Which order a lost cancel took.** When a price comes back into view smaller than it left, the replay can't know which order was cancelled. It takes the latest and repairs the guess when an event for that order appears, but until then a fill can go to the wrong order.
+* **The open.** For AMZN, INTC, MSFT and SPY the first problem comes within 1.1 seconds of 9:30, while pre-open orders are still being released; on SPY a fill at 9:30:00.036 skips 8,800 shares that rested before the file, which price-time priority can't explain from the data. AAPL's first problem is at 9:31:28 and GOOG's at 9:45:45.
+
+To run one, download and unzip a sample, then:
 
 ```bash
-./build/fulcrum_replay AAPL_2012-06-21_34200000_57600000_message_10.csv                        AAPL_2012-06-21_34200000_57600000_orderbook_10.csv
+./build/fulcrum_replay AAPL_2012-06-21_34200000_57600000_message_10.csv AAPL_2012-06-21_34200000_57600000_orderbook_10.csv [--repair]
 ```
 
-Expect some disagreement on real data. Orders that rested before the file began and deeper than its levels show up later with no history, and hidden or reserve orders can change which order is first in line.
+The replay runs at about 110,000 to 680,000 messages per second on these files, parsing and checking included.
 
 ## Broker adapter
 
