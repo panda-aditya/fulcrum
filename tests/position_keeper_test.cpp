@@ -264,7 +264,9 @@ TEST(PositionKeeperTest, Property_ExactPnlAndZeroSum_OverRandomMatching) {
                     ASSERT_EQ(keeper.total_pnl(a, mark), cash[a] + position[a] * mark)
                         << "account " << a << " mark " << mark << " trade " << trades_seen;
                 }
-                if (position[a] == 0) ASSERT_EQ(keeper.cost_basis(a), 0) << "flat with leftover basis";
+                if (position[a] == 0) {
+                    ASSERT_EQ(keeper.cost_basis(a), 0) << "flat with leftover basis";
+                }
                 const std::int64_t sign = (position[a] > 0) - (position[a] < 0);
                 if (sign != 0 && previous_sign[a] != 0 && sign != previous_sign[a]) ++flips;
                 if (sign != 0) previous_sign[a] = sign;

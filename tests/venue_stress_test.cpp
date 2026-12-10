@@ -116,7 +116,9 @@ void run_session(std::uint64_t seed, bool check, SessionOutcome& out) {
             if (!resting.empty()) {
                 const Order& target = resting[rng() % resting.size()];
                 auto r = venue.cancel(target.id, target.account, now);
-                if (check) ASSERT_EQ(r.status, Venue::Status::Accepted);
+                if (check) {
+                    ASSERT_EQ(r.status, Venue::Status::Accepted);
+                }
                 ++cov.owner_cancels;
                 absorb(r);
             }
@@ -125,7 +127,9 @@ void run_session(std::uint64_t seed, bool check, SessionOutcome& out) {
         // Injected edge cases.
         if (i % 97 == 0) {
             auto r = venue.cancel(stale_id++, 1, now);
-            if (check) ASSERT_EQ(r.status, Venue::Status::UnknownOrder);
+            if (check) {
+                ASSERT_EQ(r.status, Venue::Status::UnknownOrder);
+            }
             ++cov.stale_cancels;
             absorb(r);
         }
