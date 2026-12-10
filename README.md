@@ -9,7 +9,7 @@ It is built to be measured rather than claimed. Every message carries a simulate
 
 ## Status
 
-Phases 1, 2, 3 and 5 are complete: the order book, the matching engine, pre-trade risk with positions and kill switches, and a latency benchmark with one measured optimization (see [Performance](#performance)). Phase 4, market data replay, is next. See the [roadmap](#roadmap).
+Phases 1, 2, 3, 5 and 6 are complete: the order book, the matching engine, pre-trade risk with positions and kill switches, a latency benchmark with one measured optimization (see [Performance](#performance)), and a broker adapter that puts the same risk checks and position keeping in front of Alpaca's paper-trading API (see [Broker adapter](#broker-adapter)). Phase 4, market data replay, is next. See the [roadmap](#roadmap).
 
 ## What's here
 
@@ -20,11 +20,12 @@ Phases 1, 2, 3 and 5 are complete: the order book, the matching engine, pre-trad
 | `PositionKeeper` | Per-account position, average cost, realized and unrealized P&L in integer ticks, with overflow-checked arithmetic |
 | `RiskEngine` | Pre-trade checks with typed reject reasons: order size, notional, worst-case position, price band, rate limit, kill switch |
 | `Venue` | Runs risk, matching and positions together: submit, cancel and replace with simulated timestamps; market-order protection; manual and loss-triggered kill switches |
+| `broker::BrokerAdapter` | The same `RiskEngine` and `PositionKeeper` in front of a real broker: limit orders, cancel-then-new replace, fills booked once each in the broker's order, a journal that rebuilds the adapter after a restart |
 | `OrderGenerator` | Seeded, deterministic Poisson order flow across many accounts, for stress tests and benchmarks |
 
 Also:
 
-* **174 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
+* **293 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
 * **CI on every push.** A plain build and an AddressSanitizer + UndefinedBehaviorSanitizer build run as a matrix, and both must pass.
 
 ## What the venue looks like
@@ -202,6 +203,32 @@ In `venue`, an order that trades takes 683 ns at P50 and 1.6 µs at P99. One tha
 
 The full tables, the build and machine details, the paired before/after runs, and how to reproduce them are in [`bench/results/`](bench/results/README.md). Linux/GCC numbers aren't there yet.
 
+## Broker adapter
+
+`broker::BrokerAdapter` runs every order through the same `RiskEngine` as `Venue`, with positions and P&L from the same `PositionKeeper`, and then sends it to a broker through a `BrokerGateway`. `AlpacaGateway` implements that gateway for Alpaca's paper-trading REST API. Prices stay integer ticks of $0.0001 end to end; decimal strings from the broker are converted exactly or refused.
+
+It is built to fail closed:
+
+* **Orders are disabled until the broker's state is verified.** A fresh start needs the symbol flat with no open orders. A restart rebuilds the adapter from its journal offline, then compares the broker's position and open orders with its own before sending anything.
+* **Exposure is never released early.** An order counts against risk from the moment it is sent until the broker says it can't fill any more and every fill it reported is booked. A submit that gets no answer stays reserved until a lookup by `client_order_id` finds it, and no new order is sent while one is unsettled. If it never turns up, an operator clears it with `release_unknown()`, which is journalled.
+* **Positions move only on the broker's fills,** read in the broker's order and booked once each. A fill that matches none of the adapter's orders is booked and engages the kill switch. A fill that can't be represented halts the adapter, and only cancels go out after that.
+* **Every input and every gateway call and answer is journalled** before the adapter acts on it. A journal write that fails stops the order. Replaying a journal against the recorded answers reproduces the same state, which the tests check with the journal cut after each entry of a submit and of a poll.
+* **Only limit orders,** day or IOC. Market and fill-or-kill orders are refused. Replace is cancel-then-new, sent only once the broker confirms the original is done, sized so the whole chain never fills more than asked.
+
+The adapter is tested against a scripted fake broker, including lost answers, failed fill reads, external fills, torn journals and paging edge cases. Astra reviewed the plan and five rounds of the code.
+
+### Paper-trading smoke run
+
+`fulcrum_paper` is built when libcurl is found. It places one 1-share buy limit 5% below the bid on a paper account, replaces it a cent lower, cancels it, and checks the journal replays to the same state:
+
+```sh
+export APCA_API_KEY_ID=...        # a paper account's keys, from Alpaca's dashboard
+export APCA_API_SECRET_KEY=...
+./build/fulcrum_paper SPY         # refuses to start unless the account is flat in SPY
+```
+
+The endpoint is fixed to `paper-api.alpaca.markets`. Keys are read from the environment, sent only as request headers, and kept out of the journal and the output. Each run writes a new journal and never overwrites an old one, since after a failed run it is the record needed to recover.
+
 ## Run the demo
 
 ```bash
@@ -224,9 +251,11 @@ fulcrum/
 │   ├── position_keeper.hpp
 │   ├── risk_engine.hpp
 │   ├── venue.hpp
-│   └── order_generator.hpp
+│   ├── order_generator.hpp
+│   └── broker/               # BrokerAdapter, journal, Alpaca gateway and messages
 ├── src/                      # implementation
 ├── apps/demo.cpp             # runnable walkthrough
+├── apps/paper.cpp            # fulcrum_paper: paper-trading smoke run
 ├── tests/                    # GoogleTest suite, including stress, determinism and golden replay hashes
 ├── bench/                    # fulcrum_bench: workloads, latency histogram, TSC stopwatch
 │   └── results/              # published baseline and after runs
@@ -236,7 +265,8 @@ fulcrum/
 
 ## Limitations
 
-* **One instrument per venue,** single-threaded, in process. There is no network layer yet.
+* **One instrument per venue,** single-threaded, in process. The broker adapter also trades one symbol on one account.
+* **No live run is recorded here.** The broker adapter is tested against a fake broker; `fulcrum_paper` needs your own paper account's keys.
 * **P&L is in ticks,** with no fees, funding or currency conversion.
 * **A killed account can't send any order, including one that would reduce its position,** until an operator disengages the switch. Cancels still work.
 * **Loss limits use the last trade price as the mark,** so a thin market can make them trip late or early.
@@ -248,7 +278,7 @@ fulcrum/
 * [x] **Phase 3, risk and positions**: accounts, self-trade prevention, average-cost P&L, pre-trade risk with typed rejects, venue API, kill switches, multi-account stress and determinism tests
 * [ ] **Phase 4, market data replay**: recorded L2 data replayed deterministically against the venue
 * [x] **Phase 5, benchmarking**: per-call latency histograms and throughput for five workloads, golden replay hashes, and one measured optimization (fill-or-kill check, 118× on its workload)
-* [ ] **Phase 6, broker adapter**: the same risk engine and position keeper in front of a broker's paper-trading API
+* [x] **Phase 6, broker adapter**: the same risk engine and position keeper in front of Alpaca's paper-trading API, with a journal for restarts and a paper smoke run
 
 ## License
 
