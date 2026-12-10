@@ -48,6 +48,14 @@ bool allocation_allowed() {
 
 } // namespace
 
+// GCC inlines these replaced forms into new-expressions in this file and
+// then sees free() on memory from `new`. That pairing is exactly what the
+// replacement defines (every new below is malloc), so its
+// -Wmismatched-new-delete warning is a false positive here.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+
 // Every non-aligned form is replaced, the nothrow ones included, so all of
 // them allocate with malloc and free with free. A form left to the runtime
 // (libstdc++ uses nothrow new for stable_sort's buffer) would otherwise be
