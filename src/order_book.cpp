@@ -19,21 +19,37 @@ void OrderBook::add_order(OrderId id, AccountId account, Side side, Price price,
         throw std::overflow_error("OrderBook::add_order: account open quantity would overflow");
     }
 
-    const SequenceNumber seq = next_seq_++;
-    std::list<OrderId>::iterator it;
-
-    if (side == Side::Buy) {
-        auto& level = bids_[price];
-        level.push_back(id);
-        it = std::prev(level.end());
-    } else {
-        auto& level = asks_[price];
-        level.push_back(id);
-        it = std::prev(level.end());
+    // Strong guarantee: every step that can allocate, and so throw, runs
+    // before anything is committed, and is undone if a later one throws.
+    // The open quantity and the sequence counter are committed last, by
+    // steps that cannot throw.
+    const SequenceNumber seq = next_seq_;
+    std::list<OrderId> node{id}; // the level's list node, allocated up front
+    auto [open_it, new_account] = open_quantity_.try_emplace(account);
+    try {
+        auto rest = [&](auto& levels) {
+            auto [level_it, new_level] = levels.try_emplace(price);
+            try {
+                orders_.emplace(id, OrderLocation{Order{id, account, side, price, quantity, seq}, node.begin()});
+            } catch (...) {
+                if (new_level) levels.erase(level_it);
+                throw;
+            }
+            // splice() moves the node without allocating, and node.begin()
+            // stays valid, now pointing into the level.
+            level_it->second.splice(level_it->second.end(), node);
+        };
+        if (side == Side::Buy) {
+            rest(bids_);
+        } else {
+            rest(asks_);
+        }
+    } catch (...) {
+        if (new_account) open_quantity_.erase(open_it);
+        throw;
     }
-
-    orders_.emplace(id, OrderLocation{Order{id, account, side, price, quantity, seq}, it});
-    add_open_quantity(account, side, quantity);
+    (side == Side::Buy ? open_it->second.buy : open_it->second.sell) += quantity;
+    next_seq_ = seq + 1;
 }
 
 void OrderBook::cancel_order(OrderId id) {
@@ -71,8 +87,42 @@ void OrderBook::modify_order(OrderId id, Price new_price, Quantity new_quantity)
     if (!open_quantity_fits(existing.account, existing.side, new_quantity, existing.quantity)) {
         throw std::overflow_error("OrderBook::modify_order: account open quantity would overflow");
     }
-    cancel_order(id);
-    add_order(id, existing.account, existing.side, new_price, new_quantity);
+
+    // Loses priority: the order moves to the back of the new price level with
+    // a new sequence number. It keeps its entry in orders_, so the only
+    // allocations are the new list node and perhaps a new level. Both happen
+    // before the old position is given up, and nothing after them can throw,
+    // so a failed modify leaves the order where it was.
+    const SequenceNumber seq = next_seq_;
+    std::list<OrderId> node{id};
+    auto requeue = [&](auto& levels) {
+        auto new_level_it = levels.try_emplace(new_price).first;
+        auto& new_level = new_level_it->second;
+        new_level.splice(new_level.end(), node);
+        // Remove the old node only after the splice: when the price is
+        // unchanged the old and new levels are the same, and it must not be
+        // erased as empty in between.
+        auto old_level_it = levels.find(existing.price);
+        old_level_it->second.erase(it->second.list_it);
+        if (old_level_it->second.empty()) levels.erase(old_level_it);
+        it->second.list_it = std::prev(new_level.end());
+    };
+    if (existing.side == Side::Buy) {
+        requeue(bids_);
+    } else {
+        requeue(asks_);
+    }
+
+    Order& order = it->second.order;
+    order.price = new_price;
+    order.quantity = new_quantity;
+    order.seq = seq;
+    // The account's entry exists (it holds existing.quantity), and
+    // open_quantity_fits above ruled out underflow and overflow.
+    OpenQuantity& open = open_quantity_.find(existing.account)->second;
+    Quantity& side_open = existing.side == Side::Buy ? open.buy : open.sell;
+    side_open = side_open - existing.quantity + new_quantity;
+    next_seq_ = seq + 1;
 }
 
 void OrderBook::reduce_quantity(OrderId id, Quantity fill_quantity) {
@@ -235,11 +285,6 @@ bool OrderBook::open_quantity_fits(AccountId account, Side side, Quantity add, Q
     const Quantity current = open_quantity(account, side);
     if (release > current) return false;
     return add <= std::numeric_limits<Quantity>::max() - (current - release);
-}
-
-void OrderBook::add_open_quantity(AccountId account, Side side, Quantity quantity) {
-    auto& open = open_quantity_[account];
-    (side == Side::Buy ? open.buy : open.sell) += quantity;
 }
 
 void OrderBook::remove_open_quantity(AccountId account, Side side, Quantity quantity) {
