@@ -35,7 +35,7 @@ public:
     // std::invalid_argument if `id` already exists on this book, or if
     // `quantity` is zero, and std::overflow_error if the account's open
     // quantity on that side would exceed the Quantity range. Nothing
-    // changes when it throws.
+    // changes when it throws, std::bad_alloc included.
     void add_order(OrderId id, AccountId account, Side side, Price price, Quantity quantity);
 
     // Removes a resting order entirely. Throws std::invalid_argument if
@@ -48,10 +48,12 @@ public:
     // matches real exchange behavior, since shrinking your order doesn't
     // let you cut the queue.
     // Any price change, or a quantity increase: loses time priority
-    // (implemented as cancel + re-add at the back of the relevant level).
+    // (moved to the back of the relevant level with a new sequence number).
     //
     // Throws std::invalid_argument if `id` is not on this book, or if
-    // `new_quantity` is zero.
+    // `new_quantity` is zero, and std::overflow_error if the account's open
+    // quantity would exceed the Quantity range. Nothing changes when it
+    // throws, std::bad_alloc included.
     void modify_order(OrderId id, Price new_price, Quantity new_quantity);
 
     // Reduces the resting quantity of an order by `fill_quantity` — e.g.
@@ -162,7 +164,6 @@ private:
 
     void remove_from_level(Side side, Price price, std::list<OrderId>::iterator it);
     Quantity sum_quantity(const std::list<OrderId>& ids) const;
-    void add_open_quantity(AccountId account, Side side, Quantity quantity);
     void remove_open_quantity(AccountId account, Side side, Quantity quantity);
 };
 

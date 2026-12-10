@@ -366,7 +366,9 @@ TEST(VenueTest, AccountingOverflow_HaltsVenue_EveryLaterMessageRefused) {
         ASSERT_EQ(venue.submit(buy(id++, A, -M, 1), t++).status, Venue::Status::Accepted);
         ASSERT_EQ(venue.submit(sell(id++, A, M, 1), t++).status, Venue::Status::Accepted);
         last = venue.submit(buy(id++, B, M, 1), t++);
-        if (round < 2) ASSERT_EQ(last.status, Venue::Status::Accepted) << "round " << round;
+        if (round < 2) {
+            ASSERT_EQ(last.status, Venue::Status::Accepted) << "round " << round;
+        }
     }
 
     EXPECT_EQ(last.status, Venue::Status::Halted);

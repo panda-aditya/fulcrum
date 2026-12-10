@@ -42,6 +42,11 @@ if(FULCRUM_BUILD_BENCH)
     target_link_libraries(fulcrum_tests PRIVATE fulcrum_bench_support)
 endif()
 
+# Replaces the global operator new to fail chosen allocations, so it gets
+# an executable of its own and cannot disturb the tests above.
+add_executable(fulcrum_fault_injection_tests order_book_fault_injection_test.cpp)
+target_link_libraries(fulcrum_fault_injection_tests PRIVATE fulcrum_core GTest::gtest_main)
+
 # The replay CLI on the generated fixture must agree on every row.
 if(TARGET fulcrum_replay)
     add_test(NAME replay_cli_synthetic
@@ -51,3 +56,4 @@ endif()
 
 include(GoogleTest)
 gtest_discover_tests(fulcrum_tests)
+gtest_discover_tests(fulcrum_fault_injection_tests)

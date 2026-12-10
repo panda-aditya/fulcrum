@@ -61,7 +61,7 @@ public:
         o.report.filled_quantity += qty;
         o.report.status = o.report.filled_quantity >= o.report.quantity ? BrokerOrderStatus::Filled
                                                                         : BrokerOrderStatus::PartiallyFilled;
-        Fill f{next_activity_id(), o.report.broker_order_id, o.report.symbol, o.report.side, price, qty};
+        Fill f{next_activity_id(), o.report.broker_order_id, o.report.symbol, o.report.side, price, qty, {}};
         (publish ? feed : unpublished).push_back(f);
     }
     void publish_pending() {
@@ -70,11 +70,11 @@ public:
     }
     // A fill the adapter never asked for.
     void foreign_fill(const std::string& sym, Side side, Quantity qty, Price price) {
-        feed.push_back(Fill{next_activity_id(), "outside-" + std::to_string(++outside_), sym, side, price, qty});
+        feed.push_back(Fill{next_activity_id(), "outside-" + std::to_string(++outside_), sym, side, price, qty, {}});
     }
     // A fill reported against one of the broker's orders, on any side.
     void fill_on(const std::string& broker_id, Side side, Quantity qty, Price price) {
-        feed.push_back(Fill{next_activity_id(), broker_id, symbol, side, price, qty});
+        feed.push_back(Fill{next_activity_id(), broker_id, symbol, side, price, qty, {}});
     }
     // An activity the gateway could not read beyond its id and symbol.
     void unreadable_fill(const std::string& sym) {
