@@ -60,7 +60,10 @@ Timestamp parse_time(std::string_view text) {
     const std::size_t dot = text.find('.');
     const std::string_view whole = text.substr(0, dot);
     const std::string_view fraction = dot == std::string_view::npos ? std::string_view{} : text.substr(dot + 1);
-    if (!is_digits(whole) || (dot != std::string_view::npos && !is_digits(fraction)) || fraction.size() > 9) {
+    // LOBSTER writes some times with more than nine decimals, a float
+    // printing artifact (34397.878728270996). Those are rounded to the
+    // nearest nanosecond, half up; more than 18 decimals isn't a time.
+    if (!is_digits(whole) || (dot != std::string_view::npos && !is_digits(fraction)) || fraction.size() > 18) {
         throw std::invalid_argument("bad time '" + std::string(text) + "'");
     }
 
@@ -73,6 +76,7 @@ Timestamp parse_time(std::string_view text) {
     for (std::size_t i = 0; i < 9; ++i) {
         nanos = nanos * 10 + (i < fraction.size() ? fraction[i] - '0' : 0);
     }
+    if (fraction.size() > 9 && fraction[9] >= '5') ++nanos; // may reach 1e9: a carry into the seconds
     // seconds * 1e9 fits (checked above); adding nanos might not at the
     // very top of the range.
     const Timestamp base = seconds * kNanosPerSecond;
