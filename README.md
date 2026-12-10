@@ -9,23 +9,25 @@ It is built to be measured rather than claimed. Every message carries a simulate
 
 ## Status
 
-Phases 1, 2, 3 and 5 are complete: the order book, the matching engine, pre-trade risk with positions and kill switches, and a latency benchmark with one measured optimization (see [Performance](#performance)). Phase 4, market data replay, is next. See the [roadmap](#roadmap).
+All six phases are complete: the order book, the matching engine, pre-trade risk with positions and kill switches, replay of recorded Nasdaq order-level data (see [Market data replay](#market-data-replay)), a latency benchmark with one measured optimization (see [Performance](#performance)), and a broker adapter that puts the same risk checks and position keeping in front of Alpaca's paper-trading API (see [Broker adapter](#broker-adapter)). See the [roadmap](#roadmap).
 
 ## What's here
 
 | Component | What it does |
 |---|---|
 | `OrderBook` | Price-time priority book: add, cancel, modify, partial fill, depth queries, per-account open quantity in O(1) |
-| `MatchingEngine` | Limit and market orders; GTC, IOC and FOK; replace; self-trade prevention (cancel resting or cancel aggressor) |
+| `MatchingEngine` | Limit and market orders; GTC, IOC and FOK; replace; partial cancel that keeps queue priority; self-trade prevention (cancel resting or cancel aggressor) |
 | `PositionKeeper` | Per-account position, average cost, realized and unrealized P&L in integer ticks, with overflow-checked arithmetic |
 | `RiskEngine` | Pre-trade checks with typed reject reasons: order size, notional, worst-case position, price band, rate limit, kill switch |
 | `Venue` | Runs risk, matching and positions together: submit, cancel and replace with simulated timestamps; market-order protection; manual and loss-triggered kill switches |
+| `broker::BrokerAdapter` | The same `RiskEngine` and `PositionKeeper` in front of a real broker: limit orders, cancel-then-new replace, fills booked once each in the broker's order, a journal that rebuilds the adapter after a restart |
 | `OrderGenerator` | Seeded, deterministic Poisson order flow across many accounts, for stress tests and benchmarks |
+| `lobster::Replayer` | Replays LOBSTER (Nasdaq order-level) data through the venue and checks the book against LOBSTER's own snapshots after every message |
 
 Also:
 
-* **174 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
-* **CI on every push.** A plain build and an AddressSanitizer + UndefinedBehaviorSanitizer build run as a matrix, and both must pass.
+* **330 GoogleTest cases.** They include boundary tests for every risk check, a property test of the P&L identity over real engine trades, and the stress and determinism tests described below.
+* **CI on every push.** A plain GCC build, an AddressSanitizer + UndefinedBehaviorSanitizer build and an MSVC build on Windows, and all three must pass.
 
 ## What the venue looks like
 
@@ -96,7 +98,7 @@ flowchart LR
     engine --> accepted
     range -- no --> refused
     risk -- "first failing check" --> refused
-    client -- "cancel: no risk check, no rate limit" --> own
+    client -- "cancel / reduce: no risk check, no rate limit" --> own
     own -- yes --> book
     own -- no --> refused
 ```
@@ -184,7 +186,7 @@ It also fails if trades, cancels, replaces, self-trade cancels, kills or any of 
 
 ## Performance
 
-`fulcrum_bench` times every call into the book, the engine or the venue on one thread, using the CPU's time-stamp counter, over 1,000,000 seeded messages after 100,000 of warmup. Each figure below is the median of 5 repeats. These are service times inside the process, not wire-to-wire latency, and each includes about 20 ns of timer overhead.
+`fulcrum_bench` times every call into the book, the engine or the venue on one thread, using the CPU's time-stamp counter where the OS exposes it, over 1,000,000 seeded messages after 100,000 of warmup. Each figure below is the median of 5 repeats. These are service times inside the process, not wire-to-wire latency, and each includes about 20 ns of timer overhead.
 
 Release build, MSVC, AMD Ryzen 9 8945HS laptop on AC power, pinned to one core:
 
@@ -200,7 +202,70 @@ In `venue`, an order that trades takes 683 ns at P50 and 1.6 µs at P99. One tha
 
 **The optimization.** The first baseline showed `engine-fok` at 34.7k calls/s against 3.4M for `engine`. A fill-or-kill that couldn't fill took 159 µs at P50: the check that decides whether it can fill added up every resting order on the opposite side of the book first. It now walks orders best first and stops once the answer is known. `engine-fok` went from 34.7k to 4.1M calls/s, and that P50 from 159 µs to 70 ns. Every replay and benchmark hash is unchanged, so the same orders are accepted and filled. The other workloads send no fill-or-kill orders. Run back to back against the old build, `venue` stays within 1%.
 
-The full tables, the build and machine details, the paired before/after runs, and how to reproduce them are in [`bench/results/`](bench/results/README.md). Linux/GCC numbers aren't there yet.
+**Linux and GCC.** The same laptop running Ubuntu under WSL2, built with GCC 15.2. Every result hash matches the MSVC build:
+
+| Workload | Throughput | P50 | P90 | P99 | P99.9 |
+|---|---|---|---|---|---|
+| `book` | 15.9M calls/s | 70 ns | 100 ns | 240 ns | 411 ns |
+| `engine` | 6.2M calls/s | 131 ns | 401 ns | 815 ns | 1.5 µs |
+| `engine-fok` | 6.4M calls/s | 110 ns | 341 ns | 703 ns | 1.3 µs |
+| `venue` | 3.6M calls/s | 281 ns | 671 ns | 1.5 µs | 3.8 µs |
+| `venue-strict` | 17.5M calls/s | 70 ns | 111 ns | 361 ns | 903 ns |
+
+Against MSVC on the same commit, run the same hour, the GCC build has 1.5 to 2 times the throughput on every workload that matches orders, and about the same on `venue-strict`. The cause hasn't been profiled. Under WSL the timer is `steady_clock`, because the virtual machine hides the invariant-TSC flag, and runs drift more: up to about 15% between two full runs.
+
+The full tables, the build and machine details, the paired before/after runs, the Linux runs, and how to reproduce them are in [`bench/results/`](bench/results/README.md).
+
+## Market data replay
+
+`fulcrum_replay` reads a [LOBSTER](https://lobsterdata.com) message file (every order submission, cancel and execution on Nasdaq for one stock and day) and pushes it through the venue. After every message it compares the venue's top N price levels with LOBSTER's orderbook file, which holds the real book at that moment.
+
+* **Executions are matched, not copied.** Each visible execution becomes an immediate-or-cancel order from a separate account at the execution price and size, so the matching engine decides which resting order fills. It counts as agreeing only when that is the order LOBSTER names, at its price and size.
+* **Partial cancels keep their place in the queue,** as they do on Nasdaq, through `Venue::reduce`. With `replace` instead, which sends the order to the back, row agreement on the generated fixture falls from 100% to 16%.
+* **Orders from before the file are anonymous.** LOBSTER files start mid-session, so the first orderbook row becomes one anonymous order per level. Fills against those are reported as unverifiable, never as agreeing, because their real identity isn't in the data.
+* **Divergence is reported, not hidden.** The output gives the first row that disagrees and the first wrong fill, and counts everything it skipped: events for orders deeper than the file shows, events for orders a wrong fill already removed, submits that would cross, and venue rejects.
+* **Integers end to end.** Times are parsed from the text into nanoseconds and prices stay in LOBSTER's units (dollars × 10,000), so nothing passes through a float. The replay hash uses an explicit little-endian encoding, and one pinned value must hold on MSVC and on GCC in CI.
+
+On the two fixtures in `tests/data/lobster/`:
+
+| Fixture | Messages | Rows agreeing | Executions agreeing | Unverifiable |
+|---|---|---|---|---|
+| hand-written, every message type, each row worked out by hand | 21 | 20 / 20 | 4 / 4 | 3 |
+| generated by `tools/gen_lobster_fixture.py` from its own Python book | 3,000 | 2,999 / 2,999 | 639 / 639 | 30 |
+
+There are no numbers from real data here yet. LOBSTER's free sample files are only available after accepting their terms on [lobsterdata.com](https://lobsterdata.com), so they aren't in the repository. To run one, download a sample (for example AAPL, 2012-06-21, 10 levels), unzip it, then:
+
+```bash
+./build/fulcrum_replay AAPL_2012-06-21_34200000_57600000_message_10.csv                        AAPL_2012-06-21_34200000_57600000_orderbook_10.csv
+```
+
+Expect some disagreement on real data. Orders that rested before the file began and deeper than its levels show up later with no history, and hidden or reserve orders can change which order is first in line.
+
+## Broker adapter
+
+`broker::BrokerAdapter` runs every order through the same `RiskEngine` as `Venue`, with positions and P&L from the same `PositionKeeper`, and then sends it to a broker through a `BrokerGateway`. `AlpacaGateway` implements that gateway for Alpaca's paper-trading REST API. Prices stay integer ticks of $0.0001 end to end; decimal strings from the broker are converted exactly or refused.
+
+It is built to fail closed:
+
+* **Orders are disabled until the broker's state is verified.** A fresh start needs the symbol flat with no open orders. A restart rebuilds the adapter from its journal offline, then compares the broker's position and open orders with its own before sending anything.
+* **Exposure is never released early.** An order counts against risk from the moment it is sent until the broker says it can't fill any more and every fill it reported is booked. A submit that gets no answer stays reserved until a lookup by `client_order_id` finds it, and no new order is sent while one is unsettled. If it never turns up, an operator clears it with `release_unknown()`, which is journalled.
+* **Positions move only on the broker's fills,** read in the broker's order and booked once each. A fill that matches none of the adapter's orders is booked and engages the kill switch. A fill that can't be represented halts the adapter, and only cancels go out after that.
+* **Every input and every gateway call and answer is journalled** before the adapter acts on it. A journal write that fails stops the order. Replaying a journal against the recorded answers reproduces the same state, which the tests check with the journal cut after each entry of a submit and of a poll.
+* **Only limit orders,** day or IOC. Market and fill-or-kill orders are refused. Replace is cancel-then-new, sent only once the broker confirms the original is done, sized so the whole chain never fills more than asked.
+
+The adapter is tested against a scripted fake broker, including lost answers, failed fill reads, external fills, torn journals and paging edge cases. Astra reviewed the plan and five rounds of the code.
+
+### Paper-trading smoke run
+
+`fulcrum_paper` is built when libcurl is found. It places one 1-share buy limit 5% below the bid on a paper account, replaces it a cent lower, cancels it, and checks the journal replays to the same state:
+
+```sh
+export APCA_API_KEY_ID=...        # a paper account's keys, from Alpaca's dashboard
+export APCA_API_SECRET_KEY=...
+./build/fulcrum_paper SPY         # refuses to start unless the account is flat in SPY
+```
+
+The endpoint is fixed to `paper-api.alpaca.markets`. Keys are read from the environment, sent only as request headers, and kept out of the journal and the output. Each run writes a new journal and never overwrites an old one, since after a failed run it is the record needed to recover.
 
 ## Run the demo
 
@@ -224,19 +289,28 @@ fulcrum/
 │   ├── position_keeper.hpp
 │   ├── risk_engine.hpp
 │   ├── venue.hpp
-│   └── order_generator.hpp
+│   ├── order_generator.hpp
+│   ├── lobster.hpp           # LOBSTER message and orderbook readers
+│   ├── lobster_replay.hpp    # replay through the venue, scored against the real book
+│   └── broker/               # BrokerAdapter, journal, Alpaca gateway and messages
 ├── src/                      # implementation
-├── apps/demo.cpp             # runnable walkthrough
+├── apps/
+│   ├── demo.cpp              # runnable walkthrough
+│   ├── replay.cpp            # fulcrum_replay: LOBSTER replay with agreement report
+│   └── paper.cpp             # fulcrum_paper: paper-trading smoke run
 ├── tests/                    # GoogleTest suite, including stress, determinism and golden replay hashes
+│   └── data/lobster/         # hand-written and generated LOBSTER fixtures
+├── tools/gen_lobster_fixture.py  # fixture generator with its own independent book
 ├── bench/                    # fulcrum_bench: workloads, latency histogram, TSC stopwatch
 │   └── results/              # published baseline and after runs
-├── .github/workflows/ci.yml  # plain + sanitizer builds
+├── .github/workflows/ci.yml  # plain, sanitizer and Windows MSVC builds
 └── CMakeLists.txt
 ```
 
 ## Limitations
 
-* **One instrument per venue,** single-threaded, in process. There is no network layer yet.
+* **One instrument per venue,** single-threaded, in process. The broker adapter also trades one symbol on one account.
+* **No live run is recorded here.** The broker adapter is tested against a fake broker; `fulcrum_paper` needs your own paper account's keys.
 * **P&L is in ticks,** with no fees, funding or currency conversion.
 * **A killed account can't send any order, including one that would reduce its position,** until an operator disengages the switch. Cancels still work.
 * **Loss limits use the last trade price as the mark,** so a thin market can make them trip late or early.
@@ -246,9 +320,9 @@ fulcrum/
 * [x] **Phase 1, order book core**: price-time priority book, add/cancel/modify/partial fill, depth queries, synthetic order generator, CI with sanitizers
 * [x] **Phase 2, matching engine**: limit/market, GTC/IOC/FOK, trade generation, replace, deterministic replay of identical input
 * [x] **Phase 3, risk and positions**: accounts, self-trade prevention, average-cost P&L, pre-trade risk with typed rejects, venue API, kill switches, multi-account stress and determinism tests
-* [ ] **Phase 4, market data replay**: recorded L2 data replayed deterministically against the venue
+* [x] **Phase 4, market data replay**: Nasdaq order-level data in LOBSTER format replayed through the venue, with matching checked against the recorded fills and the book against LOBSTER's own snapshots after every message
 * [x] **Phase 5, benchmarking**: per-call latency histograms and throughput for five workloads, golden replay hashes, and one measured optimization (fill-or-kill check, 118× on its workload)
-* [ ] **Phase 6, broker adapter**: the same risk engine and position keeper in front of a broker's paper-trading API
+* [x] **Phase 6, broker adapter**: the same risk engine and position keeper in front of Alpaca's paper-trading API, with a journal for restarts and a paper smoke run
 
 ## License
 

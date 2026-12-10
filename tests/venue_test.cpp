@@ -288,6 +288,50 @@ TEST(VenueTest, Replace_BecomesMarketable_UpdatesPositions) {
     EXPECT_EQ(venue.positions().position(B), -10);
 }
 
+// --- reduce (partial cancel) ---
+
+TEST(VenueTest, Reduce_KeepsQueuePositionAndOpenExposure) {
+    auto venue = venue_with();
+    venue.submit(buy(1, A, 10000, 10), 0);
+    venue.submit(buy(2, A, 10000, 10), 1);
+
+    auto r = venue.reduce(1, A, 4, 2);
+    EXPECT_EQ(r.status, Venue::Status::Accepted);
+    EXPECT_EQ(r.resting_quantity, 4u);
+    EXPECT_EQ(venue.book().orders_at(Side::Buy, 10000), (std::vector<OrderId>{1, 2})); // still first
+    EXPECT_EQ(venue.book().open_quantity(A, Side::Buy), 14u);
+
+    // The reduced order is still first in line.
+    auto fill = venue.submit(sell(3, B, 10000, 5, TimeInForce::IOC), 3);
+    ASSERT_EQ(fill.trades.size(), 2u);
+    EXPECT_EQ(fill.trades[0].buy_order_id, 1u);
+    EXPECT_EQ(fill.trades[0].quantity, 4u);
+    EXPECT_EQ(fill.trades[1].buy_order_id, 2u);
+}
+
+TEST(VenueTest, Reduce_SkipsRateLimit) {
+    auto limits = default_limits();
+    limits.max_orders_per_window = 1;
+    auto venue = venue_with(limits);
+    venue.submit(buy(1, A, 10000, 10), 0);
+    EXPECT_EQ(venue.submit(buy(2, A, 10000, 10), 0).reject_reason, RejectReason::RateLimited);
+    EXPECT_EQ(venue.reduce(1, A, 5, 0).status, Venue::Status::Accepted);
+}
+
+TEST(VenueTest, Reduce_NonOwnerUnknownAndMalformed) {
+    auto venue = venue_with();
+    venue.submit(buy(1, A, 10000, 10), 5);
+    EXPECT_EQ(venue.reduce(1, B, 5, 6).status, Venue::Status::NotOwner);
+    EXPECT_EQ(venue.reduce(9, A, 5, 6).status, Venue::Status::UnknownOrder);
+    EXPECT_THROW(venue.reduce(1, A, 0, 6), std::invalid_argument);
+    EXPECT_THROW(venue.reduce(1, A, 10, 6), std::invalid_argument); // use cancel to remove it
+    EXPECT_THROW(venue.reduce(1, A, 11, 6), std::invalid_argument);
+    // Malformed input changes nothing, the clock included: time 6 is still fine.
+    EXPECT_THROW(venue.reduce(1, A, 10, 100), std::invalid_argument);
+    EXPECT_EQ(venue.book().get_order(1).quantity, 10u);
+    EXPECT_EQ(venue.reduce(1, A, 3, 6).status, Venue::Status::Accepted);
+}
+
 // --- fail-stop ---
 
 TEST(VenueTest, AccountingOverflow_HaltsVenue_EveryLaterMessageRefused) {
