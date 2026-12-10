@@ -59,16 +59,20 @@ if(FULCRUM_BUILD_BROKER)
         src/broker/alpaca_messages.cpp
         src/broker/broker_adapter.cpp
         src/broker/journal.cpp
+        src/broker/alpaca_gateway.cpp
     )
     target_link_libraries(fulcrum_broker PUBLIC fulcrum_core nlohmann_json::nlohmann_json)
 
     # The real HTTP transport and the paper-trading CLI need libcurl; without
-    # it everything else is still built and tested.
+    # it everything else (the Alpaca gateway included, over any transport)
+    # is still built and tested.
     find_package(CURL QUIET)
     if(CURL_FOUND)
-        message(STATUS "fulcrum: libcurl found, building the Alpaca HTTP client and fulcrum_paper")
+        message(STATUS "fulcrum: libcurl found, building the curl transport and fulcrum_paper")
+        add_library(fulcrum_broker_curl src/broker/curl_transport.cpp)
+        target_link_libraries(fulcrum_broker_curl PUBLIC fulcrum_broker CURL::libcurl)
     else()
-        message(STATUS "fulcrum: libcurl not found, skipping the Alpaca HTTP client and fulcrum_paper")
+        message(STATUS "fulcrum: libcurl not found, skipping the curl transport and fulcrum_paper")
     endif()
 endif()
 
