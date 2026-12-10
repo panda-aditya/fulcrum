@@ -7,6 +7,8 @@ An order and execution simulator in C++20: a price-time priority limit order boo
 
 It is built to be measured rather than claimed. Every message carries a simulated timestamp, and the venue's state is a pure function of the messages it receives, so any session can be replayed bit for bit. A 20,000-event, 8-account stress test checks the risk and accounting invariants after every single event.
 
+**Interactive report: [panda-aditya.github.io/fulcrum](https://panda-aditya.github.io/fulcrum/).** It runs this engine in the browser, compiled to WebAssembly from the same sources: a live order book you can send orders into, the matching rules and risk checks one click at a time, and a replay of the test fixtures that ends on the same hashes the native tests pin. The figures there are checked against this README on every build.
+
 ## Status
 
 All six phases are complete: the order book, the matching engine, pre-trade risk with positions and kill switches, replay of recorded Nasdaq order-level data (see [Market data replay](#market-data-replay)), a latency benchmark with one measured optimization (see [Performance](#performance)), and a broker adapter that puts the same risk checks and position keeping in front of Alpaca's paper-trading API (see [Broker adapter](#broker-adapter)). See the [roadmap](#roadmap).
@@ -340,14 +342,18 @@ fulcrum/
 ├── tools/gen_lobster_fixture.py  # fixture generator with its own independent book
 ├── bench/                    # fulcrum_bench: workloads, latency histogram, TSC stopwatch
 │   └── results/              # published baseline and after runs
-├── .github/workflows/ci.yml  # plain, sanitizer and Windows MSVC builds
+├── site/                     # the interactive report (Next.js, published to GitHub Pages)
+│   └── wasm/                 # the engine's WebAssembly build, its bindings and replay-hash check
+├── .github/workflows/
+│   ├── ci.yml                # plain, sanitizer and Windows MSVC builds
+│   └── pages.yml             # builds, checks and publishes the report
 └── CMakeLists.txt
 ```
 
 ## Limitations
 
 * **One instrument per venue,** single-threaded, in process. The broker adapter also trades one symbol on one account.
-* **No live run is recorded here.** The broker adapter is tested against a fake broker; `fulcrum_paper` needs your own paper account's keys.
+* **One paper run is recorded,** in SPY before the open, with nothing filled (see [Paper-trading smoke run](#paper-trading-smoke-run)). Beyond that the broker adapter is tested against a fake broker, and `fulcrum_paper` needs your own paper account's keys.
 * **P&L is in ticks,** with no fees, funding or currency conversion.
 * **A killed account can't send any order, including one that would reduce its position,** until an operator disengages the switch. Cancels still work.
 * **Loss limits use the last trade price as the mark,** so a thin market can make them trip late or early.
