@@ -35,6 +35,7 @@ AdapterConfig config(RiskLimits l = limits()) {
     c.symbol = "SPY";
     c.max_abs_price = 100'000 * kDollar;
     c.limits = l;
+    c.unknown_grace = 1'000;
     return c;
 }
 
@@ -283,8 +284,26 @@ TEST_F(BrokerAdapterTest, LostAnswerStaysReservedUntilLookupSettlesIt) {
 TEST_F(BrokerAdapterTest, LostRequestIsReleasedOnceTheBrokerSaysItNeverArrived) {
     broker.submit_modes = {FakeBroker::SubmitMode::LoseRequest};
     EXPECT_EQ(buy(1, 100).status, Status::Ambiguous);
-    EXPECT_EQ(buy(2, 100).status, Status::Sent);
+    // Not found right after the timeout: too soon to say it never arrived.
+    EXPECT_EQ(buy(2, 100).refusal, Refusal::Unreconciled);
+    EXPECT_EQ(order(1).state, State::Unknown);
+    EXPECT_EQ(adapter->state().open_buy, 100u);
+    t += 1'000; // unknown_grace later, still not there
+    EXPECT_EQ(buy(3, 100).status, Status::Sent);
     EXPECT_EQ(order(1).state, State::Rejected);
+}
+
+TEST_F(BrokerAdapterTest, SlowOrderFoundAfterAnEarlyMissStaysReserved) {
+    broker.submit_modes = {FakeBroker::SubmitMode::LoseRequest};
+    ASSERT_EQ(buy(1, 100).status, Status::Ambiguous);
+    EXPECT_EQ(buy(2, 100).refusal, Refusal::Unreconciled); // lookup: 404
+    // The broker shows it after all (it was still being accepted).
+    broker.orders["fulcrum-1"].report =
+        OrderReport{"late", "fulcrum-1", "SPY", Side::Buy, 100, 0, BrokerOrderStatus::New};
+    broker.client_of["late"] = "fulcrum-1";
+    t += 1'000;
+    EXPECT_EQ(buy(3, 1).risk_reason, RejectReason::PositionLimit);
+    EXPECT_EQ(order(1).state, State::Working);
 }
 
 TEST_F(BrokerAdapterTest, FillForAnUnsettledSubmitWaits) {
@@ -465,6 +484,96 @@ namespace {
 
 // --------------------------------------------------------- review-2 fixes
 
+TEST_F(BrokerAdapterTest, DeferredFillIsReadBeforeTheNextSubmitTakesRisk) {
+    broker.submit_modes = {FakeBroker::SubmitMode::AcceptButLoseAnswer};
+    ASSERT_EQ(buy(1, 1).status, Status::Ambiguous);
+    broker.foreign_fill("SPY", Side::Buy, 60, k100); // someone else's order
+    broker.lookup_down = true;
+    poll(); // the fill waits for the unsettled submit
+    EXPECT_TRUE(adapter->state().fills_deferred);
+    EXPECT_EQ(adapter->positions().position(1), 0);
+    broker.lookup_down = false;
+    // Settling order 1 is not enough: the waiting fill is read first, and
+    // it engages the kill switch.
+    const auto r = buy(2, 50);
+    EXPECT_EQ(r.status, Status::RiskRejected);
+    EXPECT_EQ(r.risk_reason, RejectReason::KillSwitch);
+    EXPECT_EQ(adapter->positions().position(1), 60);
+    EXPECT_FALSE(adapter->state().fills_deferred);
+}
+
+TEST_F(BrokerAdapterTest, ChainedReplaceKeepsTheTotal) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 4, k100);
+    poll();
+    ASSERT_EQ(adapter->replace(1, 2, k100 - 100, 10, tick()).status, Status::Queued);
+    poll();
+    poll();
+    ASSERT_EQ(order(2).state, State::Working);
+    EXPECT_EQ(order(2).quantity, 6u);
+    EXPECT_EQ(order(2).prior_filled, 4u);
+    // Replace the replacement to the same total: 4 filled already, so 6.
+    ASSERT_EQ(adapter->replace(2, 3, k100 - 200, 10, tick()).status, Status::Queued);
+    EXPECT_EQ(adapter->state().open_buy, 12u); // order 2's 6, and order 3's 6
+    poll();
+    poll();
+    ASSERT_EQ(order(3).state, State::Working);
+    EXPECT_EQ(order(3).quantity, 6u);
+    EXPECT_TRUE(contains(broker.log, "submit fulcrum-3 buy 6 @"));
+    EXPECT_EQ(adapter->state().open_buy, 6u);
+}
+
+TEST_F(BrokerAdapterTest, ReplacementWaitsForEachUnsettledSubmit) {
+    ASSERT_EQ(buy(1, 5).status, Status::Sent);
+    ASSERT_EQ(buy(2, 5).status, Status::Sent);
+    broker.cancel_down = true;
+    ASSERT_EQ(adapter->replace(1, 3, k100, 5, tick()).status, Status::Queued);
+    ASSERT_EQ(adapter->replace(2, 4, k100, 5, tick()).status, Status::Queued);
+    broker.cancel_down = false;
+    broker.submit_modes = {FakeBroker::SubmitMode::AcceptButLoseAnswer};
+    poll(); // cancels go out
+    poll(); // both canceled: order 3 goes, its answer is lost
+    EXPECT_EQ(order(3).state, State::Unknown);
+    EXPECT_EQ(order(4).state, State::AwaitingOriginal);
+    EXPECT_EQ(count_prefix(broker.log, "submit fulcrum-4"), 0u);
+    poll(); // 3 is settled, then 4 goes
+    EXPECT_EQ(order(3).state, State::Working);
+    EXPECT_EQ(order(4).state, State::Working);
+}
+
+TEST_F(BrokerAdapterTest, ReplacementIsDroppedWhenTheOriginalFillsInstead) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.cancel_down = true;
+    ASSERT_EQ(adapter->replace(1, 2, k100, 20, tick()).status, Status::Queued);
+    broker.execute("fulcrum-1", 10, k100); // fills before the cancel lands
+    broker.cancel_down = false;
+    poll();
+    poll();
+    EXPECT_EQ(order(1).state, State::Done);
+    EXPECT_EQ(order(1).broker_status, BrokerOrderStatus::Filled);
+    EXPECT_EQ(order(2).state, State::NotSent);
+    EXPECT_EQ(count_prefix(broker.log, "submit fulcrum-2"), 0u);
+    EXPECT_EQ(adapter->state().open_buy, 0u);
+}
+
+TEST_F(BrokerAdapterTest, WrongSideFillDoesNotReleaseTheOrder) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.fill_on("b1", Side::Sell, 5, k100);
+    broker.cancel_down = true; // so the kill switch's cancel doesn't take yet
+    poll();
+    EXPECT_EQ(adapter->positions().position(1), -5);
+    EXPECT_EQ(order(1).booked, 0u);
+    EXPECT_EQ(adapter->state().open_buy, 10u); // it can still buy 10
+    ASSERT_EQ(adapter->state().unexplained_fills.size(), 1u);
+    EXPECT_TRUE(adapter->state().kill_switch);
+    EXPECT_FALSE(adapter->disengage_kill_switch(tick())); // not until it's looked at
+    EXPECT_TRUE(adapter->state().kill_switch);
+    EXPECT_FALSE(adapter->acknowledge_unexplained_fills(2, tick()));
+    EXPECT_TRUE(adapter->acknowledge_unexplained_fills(1, tick()));
+    EXPECT_TRUE(adapter->disengage_kill_switch(tick()));
+    EXPECT_FALSE(adapter->state().kill_switch);
+}
+
 TEST_F(BrokerAdapterTest, UnreadableFillForAnotherSymbolIsSkipped) {
     broker.unreadable_fill("AAPL");
     ASSERT_EQ(buy(1, 10).status, Status::Sent);
@@ -483,6 +592,30 @@ TEST_F(BrokerAdapterTest, UnreadableFillForThisSymbolHalts) {
     ASSERT_EQ(adapter->state().unbooked_fills.size(), 1u);
     EXPECT_EQ(adapter->state().unbooked_fills[0].problem, "fractional quantity");
     EXPECT_EQ(buy(2, 1).refusal, Refusal::Halted);
+}
+
+TEST_F(BrokerAdapterTest, FeedThatRepeatsAFullPageDoesNotSpin) {
+    broker.page_size = 1;
+    broker.ignore_cursor = true; // always the first page
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 2, k100);
+    const std::size_t before = count_prefix(broker.log, "fills_after");
+    poll();
+    EXPECT_EQ(count_prefix(broker.log, "fills_after") - before, 2u); // the page, then the same page: stop
+    EXPECT_EQ(adapter->positions().position(1), 2);
+}
+
+TEST_F(BrokerAdapterTest, RefusedCancelIsRetriedWhileTheOrderIsLive) {
+    ASSERT_EQ(buy(1, 10).status, Status::Sent);
+    broker.cancel_refused = true;
+    EXPECT_TRUE(adapter->cancel(1, tick()));
+    EXPECT_EQ(count_prefix(broker.log, "cancel b1"), 1u);
+    poll(); // still New at the broker: ask again
+    EXPECT_EQ(count_prefix(broker.log, "cancel b1"), 2u);
+    broker.cancel_refused = false;
+    poll();
+    poll();
+    EXPECT_EQ(order(1).state, State::Done);
 }
 
 } // namespace

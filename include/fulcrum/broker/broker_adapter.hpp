@@ -28,6 +28,11 @@ struct AdapterConfig {
     // client_order_id = prefix + order id. Alpaca refuses a reused
     // client_order_id, so a new session should use a new prefix.
     std::string client_id_prefix = "fulcrum-";
+    // A submit that got no answer counts as never received only when a
+    // lookup by client_order_id finds nothing at least this long (in input
+    // time) after it was sent: right after a timeout the broker may not
+    // show an order it is still accepting. Positive.
+    Timestamp unknown_grace = 30'000'000'000; // 30 s in ns
 };
 
 // Why an order was refused before it reached risk.
@@ -55,21 +60,27 @@ const char* to_string(Refusal refusal);
 // moment it is sent until the broker says it can no longer fill and every
 // fill it reported has been booked:
 //   - a submit with no answer stays reserved (state Unknown) until a
-//     lookup by client_order_id settles it, and no new order passes risk
-//     while one is unsettled;
+//     lookup by client_order_id finds it, or still finds nothing
+//     unknown_grace after it was sent; no new order passes risk, and no
+//     queued replacement is sent, while one is unsettled;
 //   - a terminal status (filled, canceled, expired) releases only what the
 //     broker says did not fill; fills it reports but that have not arrived
 //     yet stay reserved;
 //   - a replace is a cancel followed by a new order, sent only once the
-//     broker confirms the original is done; both are reserved until then.
+//     broker confirms the original was canceled (if it filled or expired
+//     instead, the replacement is dropped); both are reserved until then.
+//     A replace sets the new total for the whole chain of orders it
+//     replaces: what they all filled is taken off.
 //
 // The adapter starts not started: start() enables orders only once the
 // broker shows the symbol flat with no open orders. A fill for the symbol
 // that matches none of the adapter's orders is booked (it is real
-// exposure) and engages the kill switch. A fill that cannot be represented
-// (price outside ±max_abs_price, or int64 overflow in the position keeper)
-// halts the adapter: it is kept, unbooked, for reconciliation, and only
-// cancels go out afterwards.
+// exposure) and engages the kill switch, which then stays engaged until the
+// fill is acknowledged. A fill that cannot be represented (price outside
+// ±max_abs_price, a fractional quantity, int64 overflow in the position
+// keeper) halts the adapter: it is kept, unbooked, for reconciliation, and
+// only cancels go out afterwards. A journal write that fails also halts
+// it.
 //
 // Every input carries a timestamp that must not go backwards. Given the
 // same inputs and the same gateway answers, the adapter makes the same
@@ -95,9 +106,12 @@ public:
         Quantity quantity = 0;
         TimeInForce time_in_force = TimeInForce::GTC;
         OrderState state = OrderState::Unknown;
+        Timestamp sent_at = 0;      // input time of the submit
+        Quantity prior_filled = 0;  // for a replacement: what the orders it replaced filled
         Quantity booked = 0;        // fills applied to the position keeper
         Quantity broker_filled = 0; // the broker's cumulative filled quantity
         bool broker_terminal = false;
+        std::optional<BrokerOrderStatus> broker_status; // last status read; final once terminal
         bool cancel_wanted = false; // asked for by cancel(), replace() or the kill switch
         bool cancel_sent = false;   // the broker answered the cancel request
         std::optional<OrderId> replacement; // order held until this one is done
@@ -147,8 +161,10 @@ public:
         std::optional<Quote> quote;
         std::vector<Fill> unexplained_fills;
         std::vector<Fill> unbooked_fills;
+        std::size_t unexplained_acknowledged = 0;
         std::optional<Timestamp> last_timestamp;
         std::uint64_t fills_applied = 0;
+        bool fills_deferred = false;
 
         bool operator==(const State&) const = default;
     };
@@ -167,8 +183,11 @@ public:
     bool start(Timestamp now);
 
     // After rebuilding from a journal: settles unanswered submits, reads
-    // fills and statuses, then enables orders only if the broker's position
-    // and open order count match the adapter's.
+    // every fill and every working order's status, then enables orders only
+    // if all of that succeeded, the fill feed has caught up with the
+    // broker's newest fill, and the broker's position and open orders (by
+    // client_order_id, side, quantity and filled quantity) match the
+    // adapter's. Can be retried.
     bool reconcile(Timestamp now);
 
     // Disables orders until reconcile() succeeds. restore() calls it after
@@ -203,7 +222,11 @@ public:
 
     // Engaging blocks new orders and cancels every live order.
     void engage_kill_switch(Timestamp now);
-    void disengage_kill_switch(Timestamp now);
+    // Refused (false) while an unexplained fill has not been acknowledged.
+    bool disengage_kill_switch(Timestamp now);
+    // Marks the first `count` unexplained fills as looked into. False if
+    // there are fewer than that.
+    bool acknowledge_unexplained_fills(std::size_t count, Timestamp now);
 
     State state() const;
     const TrackedOrder* find(OrderId id) const;
@@ -227,7 +250,9 @@ private:
     std::optional<Price> last_fill_price_;
     std::optional<Quote> quote_;
     std::vector<Fill> unexplained_fills_;
+    std::size_t unexplained_acknowledged_ = 0;
     std::vector<Fill> unbooked_fills_;
+    bool fills_deferred_ = false; // a fill waits for an unsettled submit
     std::optional<Timestamp> last_timestamp_;
     std::uint64_t fills_applied_ = 0;
     bool started_ = false;
@@ -251,19 +276,18 @@ private:
     Quantity reserved(const TrackedOrder& order) const;
     bool live(const TrackedOrder& order) const;
     bool any_unknown() const;
-    std::size_t live_count() const;
 
     void send(TrackedOrder& order, SubmitOutcome* outcome);
     void settle_unknown();
-    void read_fills();
+    bool read_fills();       // true if it read to the end of the feed
     void book(const Fill& fill);
-    void refresh_statuses();
+    bool refresh_statuses(); // true if every working order's status was read
     void send_cancels();
     void finish_orders();
     void check_loss_limit();
     void engage_kill_switch_internal();
     void apply_report(TrackedOrder& order, const OrderReport& report);
-    void sync();
+    bool sync(); // true if every read succeeded and nothing is unsettled
 };
 
 const char* to_string(BrokerAdapter::OrderState state);

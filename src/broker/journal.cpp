@@ -95,6 +95,7 @@ json to_json(const AdapterConfig& c) {
             {"symbol", c.symbol},
             {"max_abs_price", c.max_abs_price},
             {"client_id_prefix", c.client_id_prefix},
+            {"unknown_grace", c.unknown_grace},
             {"limits",
              {{"max_order_quantity", l.max_order_quantity},
               {"max_order_notional", l.max_order_notional},
@@ -356,6 +357,8 @@ void replay_inputs(const std::vector<json>& entries, BrokerAdapter& adapter, con
             adapter.engage_kill_switch(now);
         } else if (op == "unkill") {
             adapter.disengage_kill_switch(now);
+        } else if (op == "ack_unexplained") {
+            adapter.acknowledge_unexplained_fills(e.at("count").get<std::size_t>(), now);
         } else if (op == "require_reconcile") {
             adapter.require_reconcile();
         } else {

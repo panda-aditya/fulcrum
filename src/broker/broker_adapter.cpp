@@ -73,6 +73,7 @@ BrokerAdapter::BrokerAdapter(AdapterConfig config, BrokerGateway& gateway, Journ
         (max_position > 0 && max_position > (checked::kMax / 4) / config_.max_abs_price)) {
         throw std::invalid_argument("BrokerAdapter: position limits too large for max_abs_price");
     }
+    if (config_.unknown_grace <= 0) throw std::invalid_argument("BrokerAdapter: unknown_grace must be positive");
     risk_.register_account(config_.account, config_.limits); // validates positivity
     record({{"kind", "config"}, {"config", to_json(config_)}});
 }
@@ -108,9 +109,9 @@ bool BrokerAdapter::reconcile(Timestamp now) {
     advance_clock(now);
     record(journal_detail::input("reconcile", now));
     started_ = false;
-    sync();
-    if (any_unknown()) {
-        start_failure_ = "a submit without an answer could not be settled";
+    if (!sync()) {
+        start_failure_ = any_unknown() ? "a submit without an answer could not be settled yet"
+                                       : "fills or order statuses could not all be read";
         return false;
     }
     const Baseline b = call_baseline();
@@ -118,11 +119,34 @@ bool BrokerAdapter::reconcile(Timestamp now) {
         start_failure_ = "the broker's position and open orders could not be read";
         return false;
     }
+    if (b.last_fill_id != fill_cursor_) {
+        start_failure_ = "the broker has fills the adapter has not read yet (newest " + b.last_fill_id +
+                         ", read to " + fill_cursor_ + "); retry";
+        return false;
+    }
     const std::int64_t position = positions_.position(config_.account);
-    if (b.position != position || b.open_orders.size() != live_count()) {
-        start_failure_ = "the broker shows position " + std::to_string(b.position) + " and " +
-                         std::to_string(b.open_orders.size()) + " open orders; the adapter has " +
-                         std::to_string(position) + " and " + std::to_string(live_count());
+    if (b.position != position) {
+        start_failure_ = "the broker shows position " + std::to_string(b.position) + "; the adapter has " +
+                         std::to_string(position);
+        return false;
+    }
+    // The same open orders, one for one.
+    std::size_t matched = 0;
+    for (const auto& [id, order] : orders_) {
+        if (!live(order) || order.broker_terminal) continue;
+        const auto it = std::find_if(b.open_orders.begin(), b.open_orders.end(), [&](const OrderReport& r) {
+            return r.client_order_id == order.client_order_id;
+        });
+        if (it == b.open_orders.end() || it->side != order.side || it->quantity != order.quantity ||
+            it->filled_quantity != order.broker_filled) {
+            start_failure_ = "order " + order.client_order_id + " is not open at the broker as the adapter has it";
+            return false;
+        }
+        ++matched;
+    }
+    if (matched != b.open_orders.size()) {
+        start_failure_ = "the broker shows " + std::to_string(b.open_orders.size()) + " open orders for " +
+                         config_.symbol + "; the adapter has " + std::to_string(matched);
         return false;
     }
     started_ = true;
@@ -161,7 +185,8 @@ BrokerAdapter::SubmitOutcome BrokerAdapter::submit(OrderId id, Side side, OrderT
         return outcome;
     }
     settle_unknown();
-    if (any_unknown()) {
+    if (!any_unknown() && fills_deferred_) read_fills(); // fills that waited for that settlement
+    if (any_unknown() || fills_deferred_) {
         outcome.refusal = Refusal::Unreconciled;
         return outcome;
     }
@@ -215,17 +240,24 @@ BrokerAdapter::SubmitOutcome BrokerAdapter::replace(OrderId id, OrderId new_id, 
         return outcome;
     }
     settle_unknown();
-    if (any_unknown()) {
+    if (!any_unknown() && fills_deferred_) read_fills(); // fills that waited for that settlement
+    if (any_unknown() || fills_deferred_) {
         outcome.refusal = Refusal::Unreconciled;
         return outcome;
     }
-    // The original stays in the snapshot's open quantity: both orders are
-    // reserved until the broker confirms the original is done.
-    const RiskEngine::Order risk_order{config_.account, original.side, OrderType::Limit, new_price, new_quantity};
-    if (auto reason = risk_.check(risk_order, now, snapshot())) {
-        outcome.status = SubmitOutcome::Status::RiskRejected;
-        outcome.risk_reason = reason;
-        return outcome;
+    // new_quantity is the new total for the chain: what the original and
+    // the orders it replaced filled comes off. The original stays in the
+    // snapshot's open quantity: both are reserved until the broker
+    // confirms the original was canceled.
+    const Quantity filled = saturating_add(original.prior_filled, original.booked);
+    if (new_quantity > filled) {
+        const RiskEngine::Order risk_order{config_.account, original.side, OrderType::Limit, new_price,
+                                           new_quantity - filled};
+        if (auto reason = risk_.check(risk_order, now, snapshot())) {
+            outcome.status = SubmitOutcome::Status::RiskRejected;
+            outcome.risk_reason = reason;
+            return outcome;
+        }
     }
 
     TrackedOrder replacement;
@@ -293,10 +325,22 @@ void BrokerAdapter::engage_kill_switch(Timestamp now) {
     engage_kill_switch_internal();
 }
 
-void BrokerAdapter::disengage_kill_switch(Timestamp now) {
+bool BrokerAdapter::disengage_kill_switch(Timestamp now) {
     advance_clock(now);
     record(journal_detail::input("unkill", now));
+    if (unexplained_acknowledged_ < unexplained_fills_.size()) return false;
     risk_.disengage_kill_switch(config_.account);
+    return true;
+}
+
+bool BrokerAdapter::acknowledge_unexplained_fills(std::size_t count, Timestamp now) {
+    advance_clock(now);
+    nlohmann::json in = journal_detail::input("ack_unexplained", now);
+    in["count"] = count;
+    record(std::move(in));
+    if (count > unexplained_fills_.size()) return false;
+    unexplained_acknowledged_ = std::max(unexplained_acknowledged_, count);
+    return true;
 }
 
 // ---------------------------------------------------------------- queries
@@ -317,9 +361,11 @@ BrokerAdapter::State BrokerAdapter::state() const {
     s.last_fill_price = last_fill_price_;
     s.quote = quote_;
     s.unexplained_fills = unexplained_fills_;
+    s.unexplained_acknowledged = unexplained_acknowledged_;
     s.unbooked_fills = unbooked_fills_;
     s.last_timestamp = last_timestamp_;
     s.fills_applied = fills_applied_;
+    s.fills_deferred = fills_deferred_;
     return s;
 }
 
@@ -372,8 +418,12 @@ RiskEngine::Snapshot BrokerAdapter::snapshot() const {
 
 Quantity BrokerAdapter::reserved(const TrackedOrder& order) const {
     switch (order.state) {
-        case OrderState::AwaitingOriginal:
-            return order.quantity;
+        case OrderState::AwaitingOriginal: {
+            // What it will be sent for if the original is canceled now.
+            const TrackedOrder& original = orders_.at(*order.replaces);
+            const Quantity filled = saturating_add(original.prior_filled, original.booked);
+            return order.quantity > filled ? order.quantity - filled : 0;
+        }
         case OrderState::Unknown:
         case OrderState::Working:
             if (!order.broker_terminal) return order.quantity > order.booked ? order.quantity - order.booked : 0;
@@ -398,14 +448,6 @@ bool BrokerAdapter::any_unknown() const {
     return false;
 }
 
-std::size_t BrokerAdapter::live_count() const {
-    std::size_t n = 0;
-    for (const auto& [id, order] : orders_) {
-        if (live(order) && !order.broker_terminal) ++n;
-    }
-    return n;
-}
-
 void BrokerAdapter::send(TrackedOrder& order, SubmitOutcome* outcome) {
     const OrderIntent intent{order.client_order_id, config_.symbol, order.side,
                              order.limit_price,     order.quantity, order.time_in_force};
@@ -413,6 +455,7 @@ void BrokerAdapter::send(TrackedOrder& order, SubmitOutcome* outcome) {
     // journal shows the request without an answer and the order is
     // reserved until a lookup settles it.
     order.state = OrderState::Unknown;
+    order.sent_at = last_timestamp_.value_or(0);
     const SubmitResponse r = call_submit(intent);
     SubmitOutcome local;
     switch (r.outcome) {
@@ -445,6 +488,7 @@ void BrokerAdapter::apply_report(TrackedOrder& order, const OrderReport& report)
     }
     if (order.state == OrderState::Unknown) order.state = OrderState::Working;
     order.broker_filled = std::max(order.broker_filled, report.filled_quantity);
+    if (!order.broker_terminal) order.broker_status = report.status;
     if (is_terminal(report.status)) order.broker_terminal = true; // never un-terminates
 }
 
@@ -454,29 +498,40 @@ void BrokerAdapter::settle_unknown() {
         const LookupResponse r = call_lookup(order.client_order_id);
         if (r.outcome == Outcome::Ok && r.report) {
             apply_report(order, *r.report);
-        } else if (r.outcome == Outcome::Rejected) {
-            order.state = OrderState::Rejected; // the broker never got it
+        } else if (r.outcome == Outcome::Rejected && last_timestamp_ &&
+                   *last_timestamp_ - order.sent_at >= config_.unknown_grace) {
+            order.state = OrderState::Rejected; // still not there: the broker never got it
         }
     }
 }
 
-void BrokerAdapter::read_fills() {
+bool BrokerAdapter::read_fills() {
     for (;;) {
+        const std::string before = fill_cursor_;
         const FillPage page = call_fills(fill_cursor_);
-        if (page.outcome != Outcome::Ok) return;
+        if (page.outcome != Outcome::Ok) return false;
         for (const Fill& fill : page.fills) {
-            if (booked_fill_ids_.count(fill.activity_id) != 0) continue; // seen before
-            if (fill.symbol != config_.symbol) {
+            // Seen before (booked, or held after a halt), or another symbol:
+            // nothing to book, but the cursor moves past it.
+            if (booked_fill_ids_.count(fill.activity_id) != 0 || fill.symbol != config_.symbol) {
                 fill_cursor_ = fill.activity_id;
                 continue;
             }
             // A fill that might belong to an unsettled submit waits, with
-            // the cursor, until that submit is settled.
-            if (by_broker_id_.count(fill.broker_order_id) == 0 && any_unknown()) return;
+            // the cursor, until that submit is settled; nothing new takes
+            // risk until it has been read.
+            if (fill.problem.empty() && by_broker_id_.count(fill.broker_order_id) == 0 && any_unknown()) {
+                fills_deferred_ = true;
+                return false;
+            }
             book(fill);
             fill_cursor_ = fill.activity_id;
         }
-        if (!page.more || page.fills.empty()) return;
+        if (!page.more || page.fills.empty()) {
+            fills_deferred_ = false;
+            return true;
+        }
+        if (fill_cursor_ == before) return false; // a full page that doesn't move the cursor: the feed is stuck
     }
 }
 
@@ -497,11 +552,13 @@ void BrokerAdapter::book(const Fill& fill) {
     ++fills_applied_;
     last_fill_price_ = fill.price;
 
+    // An order's counters move only for a fill on its side: a fill on the
+    // other side must not shrink what it still has reserved.
     auto it = by_broker_id_.find(fill.broker_order_id);
-    bool explained = it != by_broker_id_.end();
-    if (explained) {
+    bool explained = false;
+    if (it != by_broker_id_.end() && fill.side == orders_.at(it->second).side) {
         TrackedOrder& order = orders_.at(it->second);
-        explained = fill.side == order.side && fill.quantity <= order.quantity - std::min(order.booked, order.quantity);
+        explained = fill.quantity <= order.quantity - std::min(order.booked, order.quantity);
         order.booked = saturating_add(order.booked, fill.quantity);
         order.broker_filled = std::max(order.broker_filled, order.booked);
     }
@@ -512,12 +569,24 @@ void BrokerAdapter::book(const Fill& fill) {
     check_loss_limit();
 }
 
-void BrokerAdapter::refresh_statuses() {
+bool BrokerAdapter::refresh_statuses() {
+    bool complete = true;
     for (auto& [id, order] : orders_) {
         if (order.state != OrderState::Working || order.broker_terminal) continue;
         const LookupResponse r = call_lookup(order.client_order_id);
-        if (r.outcome == Outcome::Ok && r.report) apply_report(order, *r.report);
+        if (r.outcome != Outcome::Ok || !r.report) {
+            complete = false;
+            continue;
+        }
+        apply_report(order, *r.report);
+        // A cancel the broker answered but that hasn't taken: still live and
+        // not pending cancel, so ask again.
+        if (order.cancel_wanted && order.cancel_sent && !order.broker_terminal &&
+            r.report->status != BrokerOrderStatus::PendingCancel) {
+            order.cancel_sent = false;
+        }
     }
+    return complete;
 }
 
 void BrokerAdapter::send_cancels() {
@@ -542,13 +611,19 @@ void BrokerAdapter::finish_orders() {
     if (!started_) return;
     for (auto& [id, order] : orders_) {
         if (order.state != OrderState::AwaitingOriginal) continue;
+        if (any_unknown()) return; // one unsettled submit at a time
         const TrackedOrder& original = orders_.at(*order.replaces);
         if (original.state != OrderState::Done && original.state != OrderState::Rejected) continue;
-        const Quantity filled = original.booked;
-        if (halted_ || risk_.kill_switch_engaged(config_.account) || order.quantity <= filled) {
+        // Only a confirmed cancel lets the replacement go: if the original
+        // filled or expired instead, the replace didn't happen.
+        const bool canceled =
+            original.state == OrderState::Done && original.broker_status == BrokerOrderStatus::Canceled;
+        const Quantity filled = saturating_add(original.prior_filled, original.booked);
+        if (!canceled || halted_ || risk_.kill_switch_engaged(config_.account) || order.quantity <= filled) {
             order.state = OrderState::NotSent;
             continue;
         }
+        order.prior_filled = filled;
         order.quantity -= filled;
         send(order, nullptr);
     }
@@ -578,12 +653,13 @@ void BrokerAdapter::engage_kill_switch_internal() {
     send_cancels();
 }
 
-void BrokerAdapter::sync() {
+bool BrokerAdapter::sync() {
     settle_unknown();
-    read_fills();
-    refresh_statuses();
+    const bool fills_read = read_fills();
+    const bool statuses_read = refresh_statuses();
     send_cancels();
     finish_orders();
+    return fills_read && statuses_read && !any_unknown();
 }
 
 // ---------------------------------------------------------------- gateway

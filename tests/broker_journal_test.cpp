@@ -29,6 +29,7 @@ AdapterConfig config(std::uint32_t max_orders = 1'000) {
     c.limits.max_orders_per_window = max_orders;
     c.limits.rate_window = std::int64_t{1} << 50; // the whole test
     c.limits.max_loss = std::int64_t{1} << 40;
+    c.unknown_grace = 1'000;
     return c;
 }
 
@@ -289,6 +290,96 @@ TEST(BrokerJournal, RestoreFromAnyCutSendsNothingBeforeReconcile) {
         }
         restored.reconcile(t + 10'000); // may or may not succeed; must not throw
     }
+}
+
+TEST(BrokerJournal, ReconcileComparesTheOpenOrdersThemselves) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 1, TimeInForce::GTC, t += 10).status, Status::Sent);
+
+    // While down: order 1 is canceled and someone opens a 100-share buy.
+    broker.set_status("fulcrum-1", BrokerOrderStatus::Canceled);
+    broker.extra_open_orders = 1;
+
+    ReplayGateway gateway(journal.entries(), &broker);
+    BrokerAdapter restored(config(), gateway);
+    restore(journal.entries(), restored, gateway);
+    broker.lookup_down = true; // order 1's status can't be read
+    EXPECT_FALSE(restored.reconcile(t += 10));
+    EXPECT_NE(restored.start_failure().find("could not all be read"), std::string::npos);
+    broker.lookup_down = false;
+    EXPECT_FALSE(restored.reconcile(t += 10)); // one open order each, but not the same one
+    EXPECT_NE(restored.start_failure().find("open orders"), std::string::npos);
+    broker.extra_open_orders = 0;
+    EXPECT_TRUE(restored.reconcile(t += 10)) << restored.start_failure();
+}
+
+TEST(BrokerJournal, ReconcileMatchesOpenOrdersOneForOne) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 1, TimeInForce::GTC, t += 10).status, Status::Sent);
+
+    // Same count, different order: the broker lists someone else's
+    // 100-share buy, not order 1.
+    broker.hidden_open_order = "fulcrum-1";
+    broker.extra_open_orders = 1;
+    ReplayGateway gateway(journal.entries(), &broker);
+    BrokerAdapter restored(config(), gateway);
+    restore(journal.entries(), restored, gateway);
+    EXPECT_FALSE(restored.reconcile(t += 10));
+    EXPECT_NE(restored.start_failure().find("fulcrum-1 is not open"), std::string::npos) << restored.start_failure();
+    broker.hidden_open_order.clear();
+    broker.extra_open_orders = 0;
+    EXPECT_TRUE(restored.reconcile(t += 10)) << restored.start_failure();
+}
+
+TEST(BrokerJournal, ReconcileRefusesWhileFillsArriveDuringIt) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 5, TimeInForce::GTC, t += 10).status, Status::Sent);
+
+    ReplayGateway gateway(journal.entries(), &broker);
+    BrokerAdapter restored(config(), gateway);
+    restore(journal.entries(), restored, gateway);
+    // An AAPL fill lands after the feed was read: the position still
+    // matches, but the adapter is behind the broker's newest fill.
+    broker.before_baseline = [&] { broker.foreign_fill("AAPL", Side::Buy, 1, k100); };
+    EXPECT_FALSE(restored.reconcile(t += 10));
+    EXPECT_NE(restored.start_failure().find("not read yet"), std::string::npos) << restored.start_failure();
+    EXPECT_TRUE(restored.reconcile(t += 10)) << restored.start_failure();
+    EXPECT_EQ(restored.state().fill_cursor, broker.feed.back().activity_id);
+}
+
+TEST(BrokerJournal, ReconcileWaitsForTheFeedToCatchUp) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 5, TimeInForce::GTC, t += 10).status, Status::Sent);
+    broker.execute("fulcrum-1", 5, k100);
+
+    ReplayGateway gateway(journal.entries(), &broker);
+    BrokerAdapter restored(config(), gateway);
+    restore(journal.entries(), restored, gateway);
+    broker.feed_down = true; // the status says filled; the fill can't be read
+    EXPECT_FALSE(restored.reconcile(t += 10));
+    broker.feed_down = false;
+    EXPECT_TRUE(restored.reconcile(t += 10)) << restored.start_failure();
+    EXPECT_EQ(restored.positions().position(1), 5);
 }
 
 TEST(BrokerJournal, FailedJournalWriteStopsTheOrder) {
