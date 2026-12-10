@@ -59,6 +59,13 @@ public:
     // Cancels a resting order. Throws std::invalid_argument if not found.
     void cancel_order(OrderId id);
 
+    // Partial cancel: cuts a resting order to `new_quantity` and keeps its
+    // place in the queue. It can't trade, since price is unchanged and the
+    // order was already resting. Throws std::invalid_argument if `id` isn't
+    // resting or `new_quantity` isn't in [1, current quantity); nothing
+    // changes then.
+    void reduce_order(OrderId id, Quantity new_quantity);
+
     // Cancels the existing resting order and resubmits it at the new
     // price/quantity as a fresh GTC limit order for the same account — so
     // a replace that becomes marketable executes immediately, exactly like
