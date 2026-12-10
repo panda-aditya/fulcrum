@@ -52,6 +52,11 @@ if(TARGET fulcrum_replay)
     add_test(NAME replay_cli_synthetic
              COMMAND fulcrum_replay ${CMAKE_CURRENT_SOURCE_DIR}/data/lobster/synthetic_message_5.csv
                      ${CMAKE_CURRENT_SOURCE_DIR}/data/lobster/synthetic_orderbook_5.csv --expect-full-agreement)
+    # The same stream with what LOBSTER leaves out left out: every message
+    # priced beyond the five levels at the time.
+    add_test(NAME replay_cli_synthetic_windowed
+             COMMAND fulcrum_replay ${CMAKE_CURRENT_SOURCE_DIR}/data/lobster/synthetic_message_5_windowed.csv
+                     ${CMAKE_CURRENT_SOURCE_DIR}/data/lobster/synthetic_orderbook_5_windowed.csv --expect-full-agreement)
 endif()
 
 include(GoogleTest)

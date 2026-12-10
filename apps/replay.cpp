@@ -1,10 +1,11 @@
 // fulcrum_replay: replays a LOBSTER message file through the venue and
 // checks the book against the matching orderbook file.
 //
-//   fulcrum_replay MESSAGE_FILE ORDERBOOK_FILE [--max-abs-price N] [--expect-full-agreement]
+//   fulcrum_replay MESSAGE_FILE ORDERBOOK_FILE [--max-abs-price N] [--repair] [--expect-full-agreement]
 //
 // Prints what happened and how much of it agreed with LOBSTER, plus the
-// replay hash. Exit codes: 0 done, 1 bad input or error, 4 with
+// replay hash. --repair resets the book to each row that disagrees, so
+// every message is judged from the real book. Exit codes: 0 done, 1 bad input or error, 4 with
 // --expect-full-agreement when anything disagreed, was skipped or was
 // refused (fills against orders from before the file are allowed).
 
@@ -23,7 +24,7 @@ using namespace fulcrum::lobster;
 namespace {
 
 void usage() {
-    std::cerr << "usage: fulcrum_replay MESSAGE_FILE ORDERBOOK_FILE [--max-abs-price N] [--expect-full-agreement]\n";
+    std::cerr << "usage: fulcrum_replay MESSAGE_FILE ORDERBOOK_FILE [--max-abs-price N] [--repair] [--expect-full-agreement]\n";
 }
 
 std::string percent(std::uint64_t part, std::uint64_t whole) {
@@ -47,6 +48,8 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--max-abs-price" && i + 1 < argc) {
             config.max_abs_price = std::strtoll(argv[++i], nullptr, 10);
+        } else if (arg == "--repair") {
+            config.repair = true;
         } else if (arg == "--expect-full-agreement") {
             expect_full = true;
         } else if (message_path.empty()) {
@@ -87,6 +90,9 @@ int main(int argc, char** argv) {
               << ", cross " << s.by_type[6] << ", halt " << s.by_type[7] << "\n";
     std::cout << "rows agreeing         " << s.rows_agreed << " / " << s.rows_scored << " ("
               << percent(s.rows_agreed, s.rows_scored) << ")\n";
+    std::cout << "  best bid and ask    " << s.rows_top_agreed << " (" << percent(s.rows_top_agreed, s.rows_scored)
+              << ")\n";
+    std::cout << "  agreeing after a resync " << s.rows_agreed_after_resync << " (a price entering view was set from that row)\n";
     std::cout << "  before any problem  " << s.rows_agreed_before_divergence;
     if (s.first_problem_line) std::cout << " (first problem on line " << *s.first_problem_line << ")";
     if (s.first_divergent_line) std::cout << ", first row disagreeing on line " << *s.first_divergent_line;
@@ -96,13 +102,22 @@ int main(int argc, char** argv) {
               << percent(s.executions_agreed, verifiable) << ")";
     if (s.first_wrong_fill_line) std::cout << ", first wrong fill on line " << *s.first_wrong_fill_line;
     std::cout << "\n";
-    std::cout << "  unverifiable        " << s.executions_unverifiable << " (orders from before the file)\n";
+    std::cout << "  unverifiable        " << s.executions_unverifiable << " (anonymous orders)\n";
+    std::cout << "  after a resync      " << s.executions_after_resync << " (the named order had been trimmed)\n";
     std::cout << "  not checked         no history " << s.executions_unobservable << ", contradicted "
               << s.executions_contradicted << ", stale " << s.executions_stale << ", refused "
               << s.executions_rejected << ", in message 1 " << s.executions_in_first_message << "\n";
     std::cout << "cancels skipped       no history " << s.outside_known_depth << ", contradicted " << s.contradicted
               << ", stale " << s.stale << "\n";
+    std::cout << "entering view         " << s.levels_resynced << " levels resynced: added " << s.resync_added
+              << ", trimmed " << s.resync_trimmed << " (" << s.orders_trimmed << " known orders removed), swapped "
+              << s.resync_swapped << ", restored " << s.resync_restored << ", would cross " << s.resync_would_cross << "\n";
+    if (s.rows_repaired != 0) {
+        std::cout << "repaired              " << s.rows_repaired << " rows, " << s.levels_repaired
+                  << " levels: added " << s.repair_added << ", trimmed " << s.repair_trimmed << "\n";
+    }
     std::cout << "crossing submits      " << s.crossing_submits_skipped << " skipped\n";
+    std::cout << "submits requeued      " << s.submits_requeued << " (ahead of orders with higher reference numbers)\n";
     std::cout << "inconsistent sizes    " << s.inconsistent << "\n";
     std::cout << "venue rejects         " << s.venue_rejects;
     for (const auto& [reason, n] : s.rejects_by_reason) std::cout << ", " << to_string(reason) << " " << n;

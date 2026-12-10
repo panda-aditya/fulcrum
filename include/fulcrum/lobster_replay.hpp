@@ -7,12 +7,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <istream>
+#include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 // Replays a LOBSTER message file through a Venue and checks the book
 // against LOBSTER's orderbook file after every message.
@@ -39,6 +42,10 @@ struct ReplayConfig {
     // default is $100,000. The position limits are derived from it, so the
     // venue always accepts them.
     Price max_abs_price = 1'000'000'000;
+    // After a row disagrees, set every price in view to what the row shows
+    // (counted), so that one disagreement doesn't carry through the rest of
+    // the file. Off: the replay runs on its own book from row 1 on.
+    bool repair = false;
 };
 
 struct ReplayStats {
@@ -50,6 +57,8 @@ struct ReplayStats {
     // occupied levels exactly, on both sides.
     std::uint64_t rows_scored = 0;
     std::uint64_t rows_agreed = 0;
+    std::uint64_t rows_top_agreed = 0; // best bid and best ask agree, price and size
+    std::uint64_t rows_agreed_after_resync = 0; // of rows_agreed, rows where this message's resync changed a price
     // Rows agreeing before the first problem of any kind (a row mismatch, a
     // wrong or contradicted fill, an inconsistency, a stale event, a
     // skipped crossing submit or a venue reject): the trusted prefix.
@@ -58,26 +67,52 @@ struct ReplayStats {
     std::optional<std::size_t> first_wrong_fill_line; // first execution filled differently
     std::optional<std::size_t> first_problem_line;    // first problem of any kind
 
-    // Every visible execution (type 4) lands in exactly one of these.
+    // Every visible execution (type 4) lands in exactly one of these. The
+    // fills of one sweep (visible executions at the same time against the
+    // same side) are judged together: LOBSTER doesn't list them in queue
+    // order, so a fill agrees when the sweep as a whole filled every order
+    // it names by exactly the named sizes.
     std::uint64_t executions_agreed = 0;      // one fill, against the order LOBSTER names, at its price and size
     std::uint64_t executions_wrong = 0;       // our engine filled something else
     std::uint64_t executions_unverifiable = 0; // one exact fill against anonymous liquidity
-    std::uint64_t executions_unobservable = 0; // unknown id priced beyond the first row's view: no history
-    std::uint64_t executions_contradicted = 0; // unknown id where the first row says none could be, or a known
-                                               // order on the other side or at another price
+    std::uint64_t executions_after_resync = 0; // names an order a resync trim changed: can't be checked
+    std::uint64_t executions_unobservable = 0; // unknown id priced out of view before it: no history
+    std::uint64_t executions_contradicted = 0; // unknown id where the previous row says none could be, or a
+                                               // known order on the other side or at another price
     std::uint64_t executions_stale = 0;       // names an order our replay already removed
     std::uint64_t executions_rejected = 0;    // the venue refused the IOC
     std::uint64_t executions_in_first_message = 0; // already in row 1, so nothing to decide
 
     // Cancels and deletes (types 2 and 3) that couldn't be applied.
-    std::uint64_t outside_known_depth = 0; // unknown id priced beyond the first row's view: skipped
-    std::uint64_t contradicted = 0;        // unknown id where the first row says none could be: skipped
+    std::uint64_t outside_known_depth = 0; // unknown id priced out of view before it: skipped
+    std::uint64_t contradicted = 0;        // unknown id where the previous row says none could be: skipped
     std::uint64_t stale = 0;               // names an order our replay already removed: skipped
 
     std::uint64_t inconsistent = 0;           // sizes, sides or prices that don't add up with our book
     std::uint64_t crossing_submits_skipped = 0; // a submit that would trade against our book: skipped
+    std::uint64_t submits_requeued = 0; // a submit placed ahead of known orders with higher reference numbers
     std::uint64_t venue_rejects = 0;          // anything the venue didn't accept
     std::map<RejectReason, std::uint64_t> rejects_by_reason;
+
+    // The moving window. LOBSTER's message file only holds messages priced
+    // within the file's N levels at the time, so a price that comes into
+    // view can hold orders placed, or have lost orders cancelled, while it
+    // was out of view. Each such price is set to what the row shows: these
+    // count what that took. Expected on real data, so not problems; zero
+    // on a file that holds every message.
+    std::uint64_t levels_resynced = 0; // prices whose depth had to change
+    Quantity resync_added = 0;         // anonymous quantity added
+    Quantity resync_trimmed = 0;       // quantity taken from the back of a queue
+    std::uint64_t orders_trimmed = 0;  // known orders removed entirely by a trim
+    Quantity resync_swapped = 0;       // a trimmed order turned out real: its events taken from the back instead
+    Quantity resync_restored = 0;      // a delete showed an order lost size out of view: put back as unknown liquidity
+    std::uint64_t resync_would_cross = 0; // a price entering view would cross our book: not added (a problem)
+
+    // Repair mode only (ReplayConfig::repair).
+    std::uint64_t rows_repaired = 0;   // rows that disagreed, after which every price in view was set from them
+    std::uint64_t levels_repaired = 0; // prices that had to change
+    Quantity repair_added = 0;
+    Quantity repair_trimmed = 0;
 
     Quantity hidden_volume = 0; // type 5
     Quantity cross_volume = 0;  // type 6
@@ -122,7 +157,7 @@ public:
     const Venue& venue() const; // throws std::logic_error before initialise
 
 private:
-    enum class TargetKind { Known, Anonymous, Stale, Unobservable, Contradicted };
+    enum class TargetKind { Known, Anonymous, Swapped, Stale, Unobservable, Contradicted };
     struct Target {
         TargetKind kind;
         OrderId internal = 0;
@@ -135,18 +170,20 @@ private:
     std::uint64_t hash_ = 14695981039346656037ULL; // FNV-1a 64 offset basis
     Timestamp last_time_ = 0;
     bool finished_ = false;
-    // The worst price each side of row 1 showed, if that side was full:
-    // only orders priced beyond it can be missing from our book.
-    std::optional<Price> initial_worst_bid_;
-    std::optional<Price> initial_worst_ask_;
+    // The view: the worst price each side of the previous row showed, if
+    // that side was full. Prices beyond it were out of view, so messages for
+    // them were left out of the file; without it, the whole side was in view.
+    std::optional<Price> view_worst_bid_;
+    std::optional<Price> view_worst_ask_;
 
     // Every venue order id comes from here, whatever its source, so feed
     // ids can never collide with ours.
     OrderId next_internal_ = 1;
     std::unordered_map<OrderId, OrderId> feed_to_internal_;
     std::unordered_map<OrderId, OrderId> internal_to_feed_;
-    // Anonymous liquidity: one order per side and price.
-    std::map<std::pair<Side, Price>, OrderId> anonymous_;
+    // Anonymous liquidity, per side and price in queue order. Created from
+    // row 1 and whenever a price comes into view holding more than we know of.
+    std::map<std::pair<Side, Price>, std::deque<OrderId>> anonymous_;
     std::unordered_map<OrderId, std::pair<Side, Price>> anonymous_by_id_;
     // Feed ids of known orders the venue removed before the feed did (a
     // wrong fill, a kill switch, self-trade prevention), with the quantity
@@ -156,11 +193,69 @@ private:
     // the order. Lookups only, never iterated, so the unordered container
     // can't affect any result.
     std::unordered_map<OrderId, std::optional<Quantity>> removed_early_;
+    // What resync trims took from known orders, by feed id, whether or not
+    // the order still rests. Used when the feed later uses that order: the
+    // trim guessed wrong. Lookups only.
+    struct Trimmed {
+        Side side = Side::Buy;
+        Price price = 0;
+        Quantity quantity = 0;
+    };
+    std::unordered_map<OrderId, Trimmed> trimmed_;
+    // Every price a resync or repair has changed: near the window's edge,
+    // where the file can have left out events for orders we know.
+    std::set<std::pair<Side, Price>> resynced_prices_;
+    bool resynced_ = false; // this message's resync changed a price
+
+    // The open sweep.
+    struct SweepFill {
+        OrderId named = 0; // our id for the order the message names
+        TargetKind kind = TargetKind::Known;
+        std::size_t line = 0;
+        bool guessed = false; // the named order had been trimmed
+    };
+    struct SweepTally {
+        std::uint64_t agreed = 0, unverifiable = 0, after_resync = 0, wrong = 0;
+        std::optional<std::size_t> first_wrong;
+    };
+    struct Sweep {
+        Timestamp time = 0;
+        Side side = Side::Buy;
+        std::vector<SweepFill> fills;
+        std::map<OrderId, Quantity> named;  // what the messages say each order filled
+        std::map<OrderId, Quantity> filled; // what our engine filled from each order
+        std::set<OrderId> off_price;        // filled at another price than its message's
+        // Orders filled in place of the one a message named, for a later
+        // message of the sweep that names them.
+        std::map<OrderId, OrderId> taken; // feed id -> our id
+        std::map<std::pair<Side, Price>, std::vector<OrderId>> taken_anonymous;
+        SweepTally counted;                   // what stats_ holds for this sweep
+        std::vector<std::size_t> prefix_rows; // rows counted as before any problem
+    };
+    std::optional<Sweep> sweep_;
 
     Venue& venue_ref();
     OrderId allocate(std::size_t line);
     Target resolve(const Message& message) const;
-    bool beyond_initial_view(Side side, Price price) const;
+    bool out_of_view(Side side, Price price) const;
+    void set_view(const BookRow& row);
+    struct DepthChange {
+        Side side;
+        Price price;
+        Quantity have; // ours
+        Quantity want; // the row's
+    };
+    void resync(const BookRow& row, Timestamp time, std::size_t line, bool whole_view);
+    void collect_changes(Side side, const std::vector<Level>& now, bool whole_view,
+                         std::vector<DepthChange>& out) const;
+    void add_anonymous(Side side, Price price, Quantity quantity, Timestamp time, std::size_t line,
+                       Quantity& added);
+    void trim(Side side, Price price, Quantity excess, Timestamp time, std::size_t line, Quantity& trimmed);
+    Quantity take_from_back(Side side, Price price, Quantity quantity, Timestamp time, std::size_t line);
+    void consume_trimmed(OrderId feed_id, Quantity quantity, bool forget);
+    void swap(const Message& message, std::size_t line);
+    void tally_sweep();
+    void close_sweep();
     void count(const Message& message, std::size_t line);
     void problem(std::size_t line);
     void check_time(Timestamp time, std::size_t line);
@@ -170,9 +265,10 @@ private:
     void retire_stale(const Message& message);
 
     void submit(const Message& message, std::size_t line);
+    void rest_known(OrderId feed, Side side, Price price, Quantity quantity, Timestamp time, std::size_t line);
     void cancel_part(const Message& message, const Target& target, bool is_delete, std::size_t line);
     void execute(const Message& message, const Target& target, std::size_t line);
-    void score(const BookRow& row, std::size_t line);
+    bool score(const BookRow& row, std::size_t line); // true when the row agrees
 
     void fold(std::uint64_t value);
     void fold_signed(std::int64_t value) { fold(static_cast<std::uint64_t>(value)); }
