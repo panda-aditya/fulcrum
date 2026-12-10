@@ -547,6 +547,7 @@ void Replayer::initialise(const Message& first, const BookRow& row, std::size_t 
         if (auto id = rest(first.side, first.price, first.size)) {
             feed_to_internal_[first.order_id] = *id;
             internal_to_feed_[*id] = first.order_id;
+            feed_size_[first.order_id] = first.size;
             if (out_of_view(first.side, first.price)) exposed_.insert(first.order_id);
         }
     }
@@ -633,6 +634,15 @@ void Replayer::apply(const Message& message, const BookRow& row, std::size_t lin
     case EventType::Halt:
         break; // counted; no visible book change
     }
+    if (auto it = feed_size_.find(message.order_id);
+        it != feed_size_.end() && message.type != EventType::Submit && message.type != EventType::HiddenExecution &&
+        message.type != EventType::Cross && message.type != EventType::Halt) {
+        if (message.type == EventType::Delete) {
+            feed_size_.erase(it);
+        } else {
+            it->second -= std::min(it->second, message.size);
+        }
+    }
     if (!config_.complete) resync(row, message.time, line, false);
     if (!score(row, line) && config_.repair) {
         ++stats_.rows_repaired;
@@ -652,6 +662,7 @@ void Replayer::submit(const Message& message, std::size_t line) {
     removed_early_.erase(message.order_id); // the id is being reused
     trimmed_.erase(message.order_id);
     exposed_.erase(message.order_id);
+    feed_size_[message.order_id] = message.size;
     // Only possible once our book has diverged: LOBSTER logs a marketable
     // order as executions of the orders it hit, plus a submit for the rest.
     if (crosses(message.side, message.price, venue_ref().book())) {
@@ -896,6 +907,19 @@ void Replayer::tally_sweep() {
 void Replayer::close_sweep() {
     if (!sweep_) return;
     const Sweep& s = *sweep_;
+    // The sweep's messages say what each order it named has left. Where we
+    // still hold more (an earlier guess left the wrong orders resting with
+    // the right depth), the extra is someone else's: it goes to the back.
+    std::set<std::pair<Side, Price>> prices;
+    for (const auto& entry : s.named) {
+        if (auto a = anonymous_by_id_.find(entry.first); a != anonymous_by_id_.end()) {
+            prices.insert(a->second);
+        } else if (venue_ref().book().contains(entry.first)) {
+            const Order& order = venue_ref().book().get_order(entry.first);
+            prices.insert({order.side, order.price});
+        }
+    }
+    for (const auto& [side, price] : prices) realign(side, price, s.time, s.fills.back().line);
     if (s.counted.first_wrong) {
         const std::size_t line = *s.counted.first_wrong;
         if (!stats_.first_wrong_fill_line) stats_.first_wrong_fill_line = line;
@@ -909,6 +933,82 @@ void Replayer::close_sweep() {
         }
     }
     sweep_.reset();
+}
+
+// At a price where a guess cut known orders, the feed's own messages can
+// show which orders we hold too much of (more than their messages leave
+// them) and which too little (cut). The cut orders really rest, so size
+// moves from the first to the second, keeping depth and queue order: the
+// level is resubmitted in order from the first order that changes.
+void Replayer::realign(Side side, Price price, Timestamp time, std::size_t line) {
+    struct Slot {
+        OrderId internal;
+        std::optional<OrderId> feed;
+        Quantity have;
+        Quantity want;
+        bool exposed;
+    };
+    std::vector<Slot> slots;
+    Quantity surplus = 0, deficit = 0;
+    for (OrderId id : venue_ref().book().orders_at(side, price)) {
+        Slot slot{id, std::nullopt, venue_ref().book().get_order(id).quantity, 0, false};
+        slot.want = slot.have;
+        if (auto feed = internal_to_feed_.find(id); feed != internal_to_feed_.end()) {
+            slot.feed = feed->second;
+            slot.exposed = exposed_.count(feed->second) != 0;
+            if (auto size = feed_size_.find(feed->second); size != feed_size_.end()) {
+                if (slot.have > size->second) {
+                    surplus += slot.have - size->second;
+                } else if (slot.have < size->second && trimmed_.count(feed->second) != 0) {
+                    deficit += std::min(size->second - slot.have, trimmed_.at(feed->second).quantity);
+                }
+            }
+        } else {
+            slot.exposed = exposed_anonymous_.count(id) != 0;
+        }
+        slots.push_back(slot);
+    }
+    Quantity move = std::min(surplus, deficit);
+    if (move == 0) return;
+    add_volume(stats_.feed_size_corrected, move, line);
+    // Take from the orders held beyond their messages, front first (those
+    // block the queue), and give to cut orders, front first.
+    Quantity take = move, give = move;
+    for (Slot& slot : slots) {
+        if (!slot.feed) continue;
+        const auto size = feed_size_.find(*slot.feed);
+        if (size == feed_size_.end()) continue;
+        if (take > 0 && slot.have > size->second) {
+            const Quantity t = std::min(take, slot.have - size->second);
+            slot.want -= t;
+            take -= t;
+        } else if (give > 0 && slot.have < size->second && trimmed_.count(*slot.feed) != 0) {
+            const Quantity g = std::min({give, size->second - slot.have, trimmed_.at(*slot.feed).quantity});
+            slot.want += g;
+            give -= g;
+            consume_trimmed(*slot.feed, g, false);
+        }
+    }
+    // Resubmit from the first slot that changes; a slot that grows has to.
+    std::size_t first = 0;
+    while (first < slots.size() && slots[first].want == slots[first].have) ++first;
+    for (std::size_t i = first; i < slots.size(); ++i) {
+        record(venue_ref().cancel(slots[i].internal, kPassive, time), line);
+        release(slots[i].internal, false);
+    }
+    for (std::size_t i = first; i < slots.size(); ++i) {
+        const Slot& slot = slots[i];
+        if (slot.want == 0) {
+            if (slot.feed) feed_size_.erase(*slot.feed);
+            continue;
+        }
+        if (slot.feed) {
+            rest_known(*slot.feed, side, price, slot.want, time, line);
+            if (slot.exposed) exposed_.insert(*slot.feed);
+        } else if (auto id = rest_anonymous(side, price, slot.want, time, line); id && slot.exposed) {
+            exposed_anonymous_.insert(*id);
+        }
+    }
 }
 
 bool Replayer::score(const BookRow& row, std::size_t line) {

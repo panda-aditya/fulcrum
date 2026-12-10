@@ -122,6 +122,8 @@ int main(int argc, char** argv) {
     }
     std::cout << "crossing submits      " << s.crossing_submits_skipped << " skipped\n";
     std::cout << "submits requeued      " << s.submits_requeued << " (ahead of orders with higher reference numbers)\n";
+    std::cout << "given back            " << s.feed_size_corrected
+              << " (to orders a guess cut, from orders held beyond what their messages left)\n";
     std::cout << "inconsistent sizes    " << s.inconsistent << "\n";
     std::cout << "venue rejects         " << s.venue_rejects;
     for (const auto& [reason, n] : s.rejects_by_reason) std::cout << ", " << to_string(reason) << " " << n;

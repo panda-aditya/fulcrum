@@ -98,6 +98,10 @@ struct ReplayStats {
     std::uint64_t inconsistent = 0;           // sizes, sides or prices that don't add up with our book
     std::uint64_t crossing_submits_skipped = 0; // a submit that would trade against our book: skipped
     std::uint64_t submits_requeued = 0; // a submit placed ahead of known orders with higher reference numbers
+    // After a sweep, at a price where a guess cut known orders: quantity we
+    // held for orders beyond what their messages leave them, given back to
+    // the cut orders, which really rest.
+    Quantity feed_size_corrected = 0;
     std::uint64_t venue_rejects = 0;          // anything the venue didn't accept
     std::map<RejectReason, std::uint64_t> rejects_by_reason;
 
@@ -216,6 +220,10 @@ private:
     // Our ids of anonymous orders that rested while their price was out of
     // view: the file may have cancelled them unseen. Lookups only.
     std::unordered_set<OrderId> exposed_anonymous_;
+    // What the feed's own messages say each known order still holds: its
+    // submitted size less every partial cancel and visible execution naming
+    // it. Lookups only.
+    std::unordered_map<OrderId, Quantity> feed_size_;
     bool resynced_ = false; // this message's resync changed a price
 
     // The open sweep.
@@ -273,6 +281,7 @@ private:
     void swap(const Message& message, std::size_t line);
     void tally_sweep();
     void close_sweep();
+    void realign(Side side, Price price, Timestamp time, std::size_t line);
     void count(const Message& message, std::size_t line);
     void problem(std::size_t line);
     void check_time(Timestamp time, std::size_t line);

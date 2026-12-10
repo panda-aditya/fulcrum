@@ -572,6 +572,38 @@ TEST(LobsterWindow, FillsAGuessDecidedAreNotFullAgreement) {
     EXPECT_EQ(replay_strings(messages, book, complete).stats.executions_wrong, 1u);
 }
 
+TEST(LobsterWindow, FeedSizesGiveACutOrderBackWhatAnotherHeld) {
+    // One level. Orders 1, 2 and 3 (10, 10, 20) rest at 100; while 101 is
+    // best, order 1 is deleted unseen. 100 comes back holding 30, so the
+    // trim takes 10 from the back: order 3, wrongly. The fill naming order 2
+    // then takes order 1 (not judged: it rested out of view). The feed's
+    // messages leave order 2 nothing, but we still hold 10 of it; order 3
+    // was cut by 10. So those 10 go back to order 3, and its fill agrees.
+    const std::string messages =
+        "1.0,1,1,10,100,1\n"
+        "1.1,1,2,10,100,1\n"
+        "1.2,1,3,20,100,1\n"
+        "1.3,1,4,10,101,1\n"
+        "1.4,3,4,10,101,1\n"
+        "1.5,4,2,10,100,1\n"
+        "1.6,4,3,20,100,1\n";
+    const std::string book =
+        "9999999999,0,100,10\n"
+        "9999999999,0,100,20\n"
+        "9999999999,0,100,40\n"
+        "9999999999,0,101,10\n"
+        "9999999999,0,100,30\n"
+        "9999999999,0,100,20\n"
+        "9999999999,0,-9999999999,0\n";
+    const ReplayStats s = replay_strings(messages, book).stats;
+    EXPECT_EQ(s.resync_trimmed, 10u);
+    EXPECT_EQ(s.executions_after_resync, 1u);
+    EXPECT_EQ(s.feed_size_corrected, 10u);
+    EXPECT_EQ(s.executions_agreed, 1u);
+    EXPECT_EQ(s.executions_wrong, 0u);
+    EXPECT_EQ(s.rows_agreed, s.rows_scored);
+}
+
 TEST(LobsterWindow, OrderCancelledOutOfViewIsTrimmedFromTheBack) {
     // Two levels. B then C rest at 99; an order at 101 pushes 99 out of
     // view, C is cancelled unseen, 99 comes back holding 10.
