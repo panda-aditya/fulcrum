@@ -23,8 +23,13 @@ namespace {
 
 // Allocations still allowed before one throws; negative means never throw.
 long long g_allocations_left = -1;
+// Allocations attempted while armed, whether or not they were allowed.
+long long g_armed_attempts = 0;
 
-void arm(long long allowed) { g_allocations_left = allowed; }
+void arm(long long allowed) {
+    g_armed_attempts = 0;
+    g_allocations_left = allowed;
+}
 void disarm() { g_allocations_left = -1; }
 
 // Disarms on every way out of a scope, so an unexpected exception can't
@@ -35,6 +40,7 @@ struct DisarmOnExit {
 
 // Counts this allocation; false when it is the one that must fail.
 bool allocation_allowed() {
+    if (g_allocations_left >= 0) ++g_armed_attempts;
     if (g_allocations_left == 0) return false;
     if (g_allocations_left > 0) --g_allocations_left;
     return true;
@@ -197,7 +203,9 @@ TEST(OrderBookFaultInjection, ModifyOrder_QuantityUpSharedLevel) {
 
 // A partial cancel (same price, smaller quantity) is what Venue::reduce
 // uses. It changes the order in place, so it must not allocate at all:
-// with every allocation failing it still succeeds and keeps priority.
+// with every allocation failing it still succeeds and keeps priority, and
+// it doesn't even try one (a path that caught bad_alloc and fell back
+// would still be caught here).
 TEST(OrderBookFaultInjection, ModifyOrder_QuantityDownNeverAllocates) {
     auto book = make_book();
     {
@@ -205,6 +213,7 @@ TEST(OrderBookFaultInjection, ModifyOrder_QuantityDownNeverAllocates) {
         arm(0);
         book->modify_order(1, 100, 4);
     }
+    EXPECT_EQ(g_armed_attempts, 0);
     const Snapshot s = snapshot(*book);
     ASSERT_EQ(s.bids.size(), 3u);
     EXPECT_EQ(std::get<0>(s.bids[0]), 1u); // still first in line
