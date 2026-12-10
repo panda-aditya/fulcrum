@@ -77,6 +77,15 @@ void MatchingEngine::cancel_order(OrderId id) {
     book_.cancel_order(id);
 }
 
+void MatchingEngine::reduce_order(OrderId id, Quantity new_quantity) {
+    const Order& existing = book_.get_order(id); // throws if not found
+    if (new_quantity == 0 || new_quantity >= existing.quantity) {
+        throw std::invalid_argument("MatchingEngine::reduce_order: new quantity must be in [1, current quantity)");
+    }
+    // Same price and a smaller quantity: OrderBook keeps time priority.
+    book_.modify_order(id, existing.price, new_quantity);
+}
+
 MatchingEngine::NewOrderResult MatchingEngine::replace_order(OrderId id, Price new_price, Quantity new_quantity) {
     const Order existing = book_.get_order(id); // throws if not found
     // Validate before cancelling: once the original is gone, a submit that

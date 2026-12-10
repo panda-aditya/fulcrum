@@ -201,6 +201,27 @@ TEST(MatchingEngineTest, CancelOrder_RemovesRestingOrder) {
     EXPECT_FALSE(engine.book().contains(1));
 }
 
+TEST(MatchingEngineTest, ReduceOrder_KeepsTimePriority) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order(1, Side::Buy, 10000, 50));
+    engine.submit(limit_order(2, Side::Buy, 10000, 50));
+    engine.reduce_order(1, 20);
+
+    EXPECT_EQ(engine.book().get_order(1).quantity, 20u);
+    EXPECT_EQ(engine.book().get_order(1).seq, 0u); // same sequence number: same place in line
+    EXPECT_EQ(engine.book().orders_at(Side::Buy, 10000), (std::vector<OrderId>{1, 2}));
+}
+
+TEST(MatchingEngineTest, ReduceOrder_InvalidQuantityOrUnknown_ThrowsAndChangesNothing) {
+    MatchingEngine engine("TEST");
+    engine.submit(limit_order(1, Side::Buy, 10000, 50));
+    EXPECT_THROW(engine.reduce_order(1, 0), std::invalid_argument);
+    EXPECT_THROW(engine.reduce_order(1, 50), std::invalid_argument);
+    EXPECT_THROW(engine.reduce_order(1, 51), std::invalid_argument);
+    EXPECT_THROW(engine.reduce_order(9, 10), std::invalid_argument);
+    EXPECT_EQ(engine.book().get_order(1).quantity, 50u);
+}
+
 TEST(MatchingEngineTest, ReplaceOrder_NonCrossingChange_StaysResting) {
     MatchingEngine engine("TEST");
     engine.submit(limit_order(1, Side::Buy, 10000, 50));

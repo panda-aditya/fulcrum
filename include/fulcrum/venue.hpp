@@ -110,6 +110,13 @@ public:
     // always pull its orders.
     Result cancel(OrderId id, AccountId account, Timestamp now);
 
+    // Partial cancel: cuts the order to `new_quantity` and keeps its place
+    // in the queue. Like cancel, it skips risk and the rate limit, since it
+    // only lowers exposure. Throws std::invalid_argument if `new_quantity`
+    // is zero, or not below the order's remaining quantity (use cancel to
+    // remove it); NotOwner and UnknownOrder are reported as for cancel.
+    Result reduce(OrderId id, AccountId account, Quantity new_quantity, Timestamp now);
+
     // Re-checks risk as a new order on the same side, with the old order's
     // remaining quantity taken out of the account's open exposure. If
     // risk refuses, the original order stays exactly as it was.
