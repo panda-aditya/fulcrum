@@ -281,37 +281,44 @@ TEST_F(BrokerAdapterTest, LostAnswerStaysReservedUntilLookupSettlesIt) {
     EXPECT_EQ(count_prefix(broker.log, "submit"), 1u);
 }
 
-TEST_F(BrokerAdapterTest, LostRequestIsSettledByResendingTheSameId) {
+TEST_F(BrokerAdapterTest, LostRequestStaysReservedUntilReleased) {
     broker.submit_modes = {FakeBroker::SubmitMode::LoseRequest};
     EXPECT_EQ(buy(1, 100).status, Status::Ambiguous);
-    // Not found right after the timeout: too soon to say anything.
+    t += 1'000'000; // long after, still not there
     EXPECT_EQ(buy(2, 100).refusal, Refusal::Unreconciled);
+    poll();
     EXPECT_EQ(order(1).state, State::Unknown);
     EXPECT_EQ(adapter->state().open_buy, 100u);
-    EXPECT_EQ(count_prefix(broker.log, "submit fulcrum-1"), 1u);
-    t += 1'000; // unknown_grace later, still not there: send it again, same id
-    EXPECT_EQ(buy(3, 100).risk_reason, RejectReason::PositionLimit);
-    EXPECT_EQ(count_prefix(broker.log, "submit fulcrum-1"), 2u);
-    EXPECT_EQ(order(1).state, State::Working); // live now, exactly once
-}
+    EXPECT_EQ(count_prefix(broker.log, "submit fulcrum-1"), 1u); // never sent again
 
-TEST_F(BrokerAdapterTest, LostRequestRefusedOnResendIsReleased) {
-    broker.submit_modes = {FakeBroker::SubmitMode::LoseRequest, FakeBroker::SubmitMode::Reject};
-    ASSERT_EQ(buy(1, 100).status, Status::Ambiguous);
-    t += 1'000;
-    EXPECT_EQ(buy(2, 100).status, Status::Sent);
+    // The operator's release: a fresh lookup finds nothing, so it goes.
+    EXPECT_TRUE(adapter->release_unknown(1, tick()));
     EXPECT_EQ(order(1).state, State::Rejected);
+    EXPECT_EQ(adapter->state().released_unknowns, 1u);
+    EXPECT_EQ(buy(3, 100).status, Status::Sent);
 }
 
-TEST_F(BrokerAdapterTest, NoResendWithTheKillSwitchOn) {
+TEST_F(BrokerAdapterTest, ReleaseIsRefusedUnlessTheBrokerSaysNotFound) {
     broker.submit_modes = {FakeBroker::SubmitMode::LoseRequest};
     ASSERT_EQ(buy(1, 100).status, Status::Ambiguous);
-    adapter->engage_kill_switch(tick());
+    EXPECT_FALSE(adapter->release_unknown(1, tick())); // too soon
+    t += 1'000;
+    broker.lookup_down = true;
+    EXPECT_FALSE(adapter->release_unknown(1, tick())); // no answer is not "not found"
+    EXPECT_EQ(order(1).state, State::Unknown);
+    EXPECT_FALSE(adapter->release_unknown(2, tick())); // no such order
+}
+
+TEST_F(BrokerAdapterTest, ReleaseOfAnOrderThatTurnsUpSettlesItInstead) {
+    broker.submit_modes = {FakeBroker::SubmitMode::AcceptButLoseAnswer};
+    ASSERT_EQ(buy(1, 100).status, Status::Ambiguous);
+    broker.lookup_down = true;
     t += 1'000;
     poll();
-    EXPECT_EQ(count_prefix(broker.log, "submit fulcrum-1"), 1u);
-    EXPECT_EQ(order(1).state, State::Unknown);
-    EXPECT_EQ(adapter->state().open_buy, 100u); // still reserved
+    broker.lookup_down = false;
+    EXPECT_FALSE(adapter->release_unknown(1, tick()));
+    EXPECT_EQ(order(1).state, State::Working);
+    EXPECT_EQ(adapter->state().open_buy, 100u);
 }
 
 TEST_F(BrokerAdapterTest, SlowOrderFoundAfterAnEarlyMissStaysReserved) {
@@ -697,6 +704,16 @@ TEST_F(BrokerAdapterTest, LookupOfADifferentOrderSettlesNothing) {
     EXPECT_EQ(order(1).state, State::Unknown);
     EXPECT_TRUE(adapter->state().kill_switch);
     EXPECT_EQ(adapter->state().mismatched_reports, 1u);
+}
+
+TEST_F(BrokerAdapterTest, FilledReportWithoutTheFillsSettlesNothing) {
+    broker.submit_modes = {FakeBroker::SubmitMode::AcceptButLoseAnswer};
+    ASSERT_EQ(buy(1, 100).status, Status::Ambiguous);
+    broker.orders["fulcrum-1"].report.status = BrokerOrderStatus::Filled; // but filled_qty 0
+    EXPECT_EQ(buy(2, 50).refusal, Refusal::Unreconciled);
+    EXPECT_EQ(order(1).state, State::Unknown);
+    EXPECT_EQ(adapter->state().open_buy, 100u);
+    EXPECT_TRUE(adapter->state().kill_switch);
 }
 
 } // namespace

@@ -60,11 +60,9 @@ const char* to_string(Refusal refusal);
 // moment it is sent until the broker says it can no longer fill and every
 // fill it reported has been booked:
 //   - a submit with no answer stays reserved (state Unknown) until a
-//     lookup by client_order_id finds it, or the broker settles it: once
-//     unknown_grace has passed with nothing found, the same order is sent
-//     again under the same client_order_id, which the broker accepts at
-//     most once (accepted: live now; refused: never there). No new order
-//     passes risk, and no queued replacement is sent, while one is
+//     lookup by client_order_id finds it, or the operator releases it
+//     with release_unknown(). Nothing is ever sent to settle it. No new
+//     order passes risk, and no queued replacement is sent, while one is
 //     unsettled or the fill feed could not be read;
 //   - a terminal status (filled, canceled, expired) releases only what the
 //     broker says did not fill; fills it reports but that have not arrived
@@ -170,6 +168,7 @@ public:
         bool fills_behind = false;
         bool ever_started = false;
         std::size_t mismatched_reports = 0;
+        std::size_t released_unknowns = 0;
 
         bool operator==(const State&) const = default;
     };
@@ -231,6 +230,13 @@ public:
     void engage_kill_switch(Timestamp now);
     // Refused (false) while an unexplained fill has not been acknowledged.
     bool disengage_kill_switch(Timestamp now);
+    // The operator's release of an Unknown order the broker has no record
+    // of. Refused (false) unless unknown_grace has passed since it was sent
+    // and a lookup made now gets a definite "not found"; a lookup that
+    // finds it settles it as usual instead. Only lookups go out, so it is
+    // allowed before reconcile() too. If the order turns up later its fills
+    // are unexplained and engage the kill switch.
+    bool release_unknown(OrderId id, Timestamp now);
     // Marks the first `count` unexplained fills as looked into. False if
     // there are fewer than that.
     bool acknowledge_unexplained_fills(std::size_t count, Timestamp now);
@@ -262,6 +268,7 @@ private:
     bool fills_behind_ = false; // a fill waits for an unsettled submit, or the last read failed
     bool ever_started_ = false; // start() can't be used again: reconcile()
     std::size_t mismatched_reports_ = 0; // order reports that didn't match the order
+    std::size_t released_unknowns_ = 0;  // Unknown orders the operator released
     std::optional<Timestamp> last_timestamp_;
     std::uint64_t fills_applied_ = 0;
     bool started_ = false;

@@ -504,5 +504,55 @@ TEST(BrokerJournal, ReconcileComparesBrokerOrderIds) {
     EXPECT_TRUE(restored.reconcile(t += 10)) << restored.start_failure();
 }
 
+TEST(BrokerJournal, RecoveryNeverPostsAndReleaseIsReplayed) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    Timestamp t = 1'000;
+    ASSERT_TRUE(live.start(t += 10));
+    live.update_quote(k100 - 100, k100 + 100, t += 10);
+    broker.submit_modes = {FakeBroker::SubmitMode::LoseRequest};
+    ASSERT_EQ(live.submit(1, Side::Buy, OrderType::Limit, k100, 100, TimeInForce::GTC, t += 10).status,
+              Status::Ambiguous);
+
+    broker.log.clear();
+    t += 10'000; // well past the grace period
+    ReplayGateway gateway(journal.entries(), &broker);
+    Journal resumed;
+    BrokerAdapter restored(config(), gateway, &resumed);
+    restore(journal.entries(), restored, gateway);
+    EXPECT_FALSE(restored.reconcile(t += 10)); // the lost submit is still unsettled
+    EXPECT_EQ(count_prefix(broker.log, "submit"), 0u);
+    EXPECT_EQ(restored.find(1)->state, BrokerAdapter::OrderState::Unknown);
+
+    EXPECT_TRUE(restored.release_unknown(1, t += 10));
+    EXPECT_TRUE(restored.reconcile(t += 10)) << restored.start_failure();
+    EXPECT_EQ(count_prefix(broker.log, "submit"), 0u);
+
+    // The release is an input: a second restore reproduces it.
+    ReplayGateway again(resumed.entries(), &broker);
+    BrokerAdapter twice(config(), again);
+    restore(resumed.entries(), twice, again);
+    EXPECT_EQ(twice.find(1)->state, BrokerAdapter::OrderState::Rejected);
+    EXPECT_EQ(twice.state().released_unknowns, 1u);
+}
+
+TEST(BrokerJournal, JournalOfAnotherVersionIsRefused) {
+    FakeBroker broker;
+    Journal journal;
+    BrokerAdapter live(config(), broker, &journal);
+    ASSERT_TRUE(live.start(1'000));
+    std::vector<nlohmann::json> entries = journal.entries();
+    entries.at(0).at("config")["version"] = 1;
+    ReplayGateway gateway(entries, &broker);
+    BrokerAdapter restored(config(), gateway);
+    try {
+        restore(entries, restored, gateway);
+        FAIL() << "a version-1 journal was replayed";
+    } catch (const ReplayMismatch& e) {
+        EXPECT_NE(std::string(e.what()).find("version 1"), std::string::npos) << e.what();
+    }
+}
+
 } // namespace
 } // namespace fulcrum::broker

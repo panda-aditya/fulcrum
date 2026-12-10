@@ -344,6 +344,28 @@ bool BrokerAdapter::disengage_kill_switch(Timestamp now) {
     return true;
 }
 
+bool BrokerAdapter::release_unknown(OrderId id, Timestamp now) {
+    advance_clock(now);
+    nlohmann::json in = journal_detail::input("release_unknown", now);
+    in["id"] = id;
+    record(std::move(in));
+    const auto it = orders_.find(id);
+    if (it == orders_.end() || it->second.state != OrderState::Unknown) return false;
+    TrackedOrder& order = it->second;
+    if (now - order.sent_at < config_.unknown_grace) return false;
+    // One more look, now: found means it settles as usual; only a definite
+    // "no such order" lets the operator's release through.
+    const LookupResponse r = call_lookup(order.client_order_id);
+    if (r.outcome == Outcome::Ok && r.report) {
+        apply_report(order, *r.report);
+        return false;
+    }
+    if (r.outcome != Outcome::Rejected) return false;
+    order.state = OrderState::Rejected;
+    ++released_unknowns_;
+    return true;
+}
+
 bool BrokerAdapter::acknowledge_unexplained_fills(std::size_t count, Timestamp now) {
     advance_clock(now);
     nlohmann::json in = journal_detail::input("ack_unexplained", now);
@@ -379,6 +401,7 @@ BrokerAdapter::State BrokerAdapter::state() const {
     s.fills_behind = fills_behind_;
     s.ever_started = ever_started_;
     s.mismatched_reports = mismatched_reports_;
+    s.released_unknowns = released_unknowns_;
     return s;
 }
 
@@ -505,6 +528,8 @@ bool BrokerAdapter::apply_report(TrackedOrder& order, const OrderReport& report)
     // not settled by it, and engages the kill switch.
     if (report.client_order_id != order.client_order_id || report.symbol != config_.symbol ||
         report.side != order.side || report.quantity != order.quantity || report.broker_order_id.empty() ||
+        report.filled_quantity > report.quantity ||
+        (report.status == BrokerOrderStatus::Filled && report.filled_quantity != report.quantity) ||
         (!order.broker_order_id.empty() && report.broker_order_id != order.broker_order_id)) {
         ++mismatched_reports_;
         engage_kill_switch_internal();
@@ -522,37 +547,14 @@ bool BrokerAdapter::apply_report(TrackedOrder& order, const OrderReport& report)
 }
 
 void BrokerAdapter::settle_unknown() {
+    // Lookup only: nothing is ever sent to settle a submit. Not found
+    // proves nothing (the broker may still be accepting it, or never got
+    // it), so the order stays Unknown and reserved until a lookup finds it
+    // or the operator releases it with release_unknown().
     for (auto& [id, order] : orders_) {
         if (order.state != OrderState::Unknown) continue;
         const LookupResponse r = call_lookup(order.client_order_id);
-        if (r.outcome == Outcome::Ok && r.report) {
-            apply_report(order, *r.report);
-            continue;
-        }
-        // Not found. Right after a timeout that proves nothing: the broker
-        // may still be accepting it. Once unknown_grace has passed, ask the
-        // broker to settle it: send the same order again, with the same
-        // client_order_id, which the broker accepts at most once.
-        //   accepted       -> it never existed before; it is live now
-        //   duplicate id   -> it exists (Ambiguous): look it up again later
-        //   refused        -> the broker has no order with this id
-        //   no answer      -> still unknown
-        // Not while halted or with the kill switch on: it stays reserved.
-        if (r.outcome != Outcome::Rejected || !last_timestamp_ ||
-            *last_timestamp_ - order.sent_at < config_.unknown_grace || halted_ ||
-            risk_.kill_switch_engaged(config_.account)) {
-            continue;
-        }
-        const OrderIntent intent{order.client_order_id, config_.symbol, order.side,
-                                 order.limit_price,     order.quantity, order.time_in_force};
-        const SubmitResponse probe = call_submit(intent);
-        if (probe.outcome == Outcome::Ok && !probe.broker_order_id.empty()) {
-            order.broker_order_id = probe.broker_order_id;
-            by_broker_id_[probe.broker_order_id] = order.id;
-            order.state = OrderState::Working;
-        } else if (probe.outcome == Outcome::Rejected) {
-            order.state = OrderState::Rejected;
-        }
+        if (r.outcome == Outcome::Ok && r.report) apply_report(order, *r.report);
     }
 }
 

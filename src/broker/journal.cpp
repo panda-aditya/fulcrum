@@ -88,9 +88,14 @@ auto parse_result(const json& j, F f) {
 
 } // namespace
 
+// Bumped whenever replaying the same inputs would make different calls:
+// a journal of another version is refused rather than misread.
+// 2: an Unknown order is never released by a lookup miss.
+constexpr int kJournalVersion = 2;
+
 json to_json(const AdapterConfig& c) {
     const RiskLimits& l = c.limits;
-    return {{"version", 1},
+    return {{"version", kJournalVersion},
             {"account", c.account},
             {"symbol", c.symbol},
             {"max_abs_price", c.max_abs_price},
@@ -333,6 +338,11 @@ void replay_inputs(const std::vector<json>& entries, BrokerAdapter& adapter, con
     for (const json& e : entries) {
         if (e.at("kind") == "config") {
             json recorded = e.at("config");
+            if (!recorded.is_object() || recorded.value("version", 0) != kJournalVersion) {
+                throw ReplayMismatch("journal replay: journal version " + recorded.value("version", json(0)).dump() +
+                                     " is not " + std::to_string(kJournalVersion) +
+                                     "; replay it with the build that wrote it");
+            }
             if (recorded != to_json(adapter.config())) {
                 throw ReplayMismatch("journal replay: the journal was written with a different configuration: " +
                                      recorded.dump());
@@ -365,6 +375,8 @@ void replay_inputs(const std::vector<json>& entries, BrokerAdapter& adapter, con
             adapter.engage_kill_switch(now);
         } else if (op == "unkill") {
             adapter.disengage_kill_switch(now);
+        } else if (op == "release_unknown") {
+            adapter.release_unknown(e.at("id").get<OrderId>(), now);
         } else if (op == "ack_unexplained") {
             adapter.acknowledge_unexplained_fills(e.at("count").get<std::size_t>(), now);
         } else if (op == "require_reconcile") {
