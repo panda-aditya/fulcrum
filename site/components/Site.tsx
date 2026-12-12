@@ -10,7 +10,7 @@ export const WRITE_UP_URL = "https://adityapanda.dev/projects/fulcrum";
 export const REPO_URL = "https://github.com/panda-aditya/fulcrum";
 export const BLOB = `${REPO_URL}/blob/main`;
 export const TREE = `${REPO_URL}/tree/main`;
-export const LUMINA_URL = "https://panda-aditya.github.io/lumina-engine/";
+export const LUMINA_URL = "https://lumina.adityapanda.dev/";
 
 export const SECTIONS = [
   ["book", "Book"],
