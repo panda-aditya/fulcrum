@@ -1,7 +1,8 @@
 name: Report site
 
 # Builds the interactive report (site/) and publishes it to GitHub Pages at
-# https://panda-aditya.github.io/fulcrum/.
+# https://fulcrum.adityapanda.dev/ (a custom domain; the github.io address
+# redirects there).
 #
 # Every pull request builds and checks it; only a push to main (or a manual
 # run on main) deploys. Before anything is published:
@@ -10,10 +11,11 @@ name: Report site
 #   hashes the native test suite pins (site/wasm/check.mjs);
 # - every figure on the page is checked against the README
 #   (site/scripts/check-figures.mjs);
-# - a headless browser loads the built site under /fulcrum and drives it
+# - a headless browser loads the built site and drives it
 #   (site/scripts/smoke.mjs).
 #
-# One-time setup: Settings > Pages > Source: "GitHub Actions".
+# One-time setup: Settings > Pages > Source: "GitHub Actions", custom domain
+# fulcrum.adityapanda.dev (a CNAME record to panda-aditya.github.io).
 
 on:
   push:
@@ -68,8 +70,6 @@ jobs:
 
       - name: Build the static site
         working-directory: site
-        env:
-          NEXT_PUBLIC_BASE_PATH: /fulcrum
         run: npm run build
 
       - name: Browser smoke test
