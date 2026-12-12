@@ -1,5 +1,6 @@
-// Serves the static export (out/) under the same path GitHub Pages uses, /fulcrum, so a local check sees what
-// the deployed site will: the base path, the .wasm served as application/wasm, and trailing-slash URLs.
+// Serves the static export (out/) the way GitHub Pages does, from the root (or under NEXT_PUBLIC_BASE_PATH if
+// the build used one), so a local check sees what the deployed site will: the .wasm served as
+// application/wasm, and trailing-slash URLs.
 //   node scripts/serve.mjs [port]
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
@@ -7,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../out");
-const BASE = process.env.NEXT_PUBLIC_BASE_PATH ?? "/fulcrum";
+const BASE = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 const port = Number(process.argv[2] ?? process.env.PORT ?? 4310);
 const TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -27,7 +28,7 @@ const TYPES = {
 export function start(p = port) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
-    if (url.pathname === "/" || url.pathname === BASE) {
+    if (BASE && (url.pathname === "/" || url.pathname === BASE)) {
       res.writeHead(302, { location: `${BASE}/` });
       return res.end();
     }

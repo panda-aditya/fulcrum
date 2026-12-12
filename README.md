@@ -7,7 +7,7 @@ An order and execution simulator in C++20: a price-time priority limit order boo
 
 It is built to be measured rather than claimed. Every message carries a simulated timestamp, and the venue's state is a pure function of the messages it receives, so any session can be replayed bit for bit. A 20,000-event, 8-account stress test checks the risk and accounting invariants after every single event.
 
-**Interactive report: [panda-aditya.github.io/fulcrum](https://panda-aditya.github.io/fulcrum/).** It runs this engine in the browser, compiled to WebAssembly from the same sources: a live order book you can send orders into, the matching rules and risk checks one click at a time, and a replay of the test fixtures that ends on the same hashes the native tests pin. The figures there are checked against this README on every build.
+**Interactive report: [fulcrum.adityapanda.dev](https://fulcrum.adityapanda.dev/).** It runs this engine in the browser, compiled to WebAssembly from the same sources: a live order book you can send orders into, the matching rules and risk checks one click at a time, and a replay of the test fixtures that ends on the same hashes the native tests pin. The figures there are checked against this README on every build.
 
 ## Status
 

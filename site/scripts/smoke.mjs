@@ -1,4 +1,4 @@
-// The browser check before publishing: serves the static export under /fulcrum as Pages will, opens it in a
+// The browser check before publishing: serves the static export as Pages will, opens it in a
 // headless Chromium and checks that the engine loads as WebAssembly, the live book trades, an order goes
 // through, a risk scenario rejects, and the replay ends on the hash the native tests pin.
 //   npm run build && npm run smoke
@@ -17,8 +17,8 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-  const wasm = page.waitForResponse((r) => r.url().endsWith("/fulcrum/wasm/fulcrum.wasm"));
-  await page.goto(`http://127.0.0.1:${port}/fulcrum/`);
+  const wasm = page.waitForResponse((r) => r.url().endsWith("/wasm/fulcrum.wasm"));
+  await page.goto(`http://127.0.0.1:${port}/`);
   const w = await wasm;
   if (w.status() !== 200) fail(`fulcrum.wasm: HTTP ${w.status()}`);
   if (!(w.headers()["content-type"] ?? "").startsWith("application/wasm")) fail(`fulcrum.wasm served as ${w.headers()["content-type"]}`);

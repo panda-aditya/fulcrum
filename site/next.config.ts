@@ -1,8 +1,8 @@
 import type { NextConfig } from "next";
 
-// A static export for GitHub Pages, served under /fulcrum (the repository's
-// path). NEXT_PUBLIC_BASE_PATH overrides it, e.g. "" for a local preview.
-const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "/fulcrum";
+// A static export for GitHub Pages, served from the root of its own domain
+// (fulcrum.adityapanda.dev). NEXT_PUBLIC_BASE_PATH serves it under a path instead.
+const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
 const nextConfig: NextConfig = {
   output: "export",
